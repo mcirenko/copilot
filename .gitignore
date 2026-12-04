@@ -1,0 +1,16 @@
+﻿# Large datasets, model bundles & live runtime files
+data/*.parquet
+data/*.joblib
+data/*.csv
+data/*.jsonl
+data/ff_calendar_cache.json
+data/journal/
+
+# Python & IDE artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/
+.idea/
+*.iml
+.ipynb_checkpoints/

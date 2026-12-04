@@ -1,0 +1,709 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>NQ Quant Copilot</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <link rel="icon" type="image/png" sizes="64x64" href="/static/favicon-64.png" />
+  <link rel="apple-touch-icon" href="/static/feruza_logo.png" />
+  <style>
+    :root {
+      --bg: #0d1117; --card: #161b22; --border: #30363d;
+      --text: #e6edf3; --muted: #8b949e;
+      --green: #2ea043; --red: #f85149; --amber: #d29922; --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
+    body { margin: 0; padding: 16px; background: var(--bg); color: var(--text); }
+    .topbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; margin-bottom: 14px;
+    }
+    .title { font-size: 18px; font-weight: 700; letter-spacing: 0.4px; }
+    .badge {
+      padding: 4px 10px; border-radius: 6px; font-size: 12px; font-weight: 700; text-transform: uppercase;
+      border: 1px solid var(--border); background: #21262d; display: inline-block;
+    }
+    .badge.green { background: rgba(46,160,67,0.2); border-color: var(--green); color: #7ee787; }
+    .badge.red { background: rgba(248,81,73,0.2); border-color: var(--red); color: #ffa198; }
+    .badge.amber { background: rgba(210,153,34,0.2); border-color: var(--amber); color: #f2cc60; }
+    .badge.blue { background: rgba(88,166,255,0.2); border-color: var(--blue); color: #a5d6ff; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    select, button {
+      background: #21262d; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; cursor: pointer;
+    }
+    button:hover { border-color: var(--blue); }
+    button.primary { background: #1f6feb; border-color: #388bfd; font-weight: 600; }
+    .grid-top { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; margin-bottom: 14px; }
+    .grid-specs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-bottom: 14px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+    }
+    .card h3 { margin: 0 0 10px 0; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .log-header {
+      display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 10px;
+    }
+    .log-header h3 { margin: 0; }
+    .stats-bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+    .metric .lbl { font-size: 11px; color: var(--muted); }
+    .metric .val { font-size: 20px; font-weight: 700; margin-top: 2px; }
+    .bar-row { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 13px; }
+    .bar-lbl { width: 92px; color: var(--muted); }
+    .bar-track { flex: 1; height: 12px; background: #21262d; border-radius: 6px; overflow: hidden; }
+    .bar-fill { height: 100%; transition: width 0.15s ease; }
+    .bar-val { width: 46px; text-align: right; font-weight: 600; }
+    .spec-card { transition: border-color 0.2s, box-shadow 0.2s; }
+    .spec-card.alert-fire { border-color: var(--green); box-shadow: 0 0 14px rgba(46,160,67,0.35); }
+    .spec-card.alert-short { border-color: var(--red); box-shadow: 0 0 14px rgba(248,81,73,0.35); }
+    .spec-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
+    .spec-title { font-size: 16px; font-weight: 700; }
+    .spec-note { font-size: 11px; color: var(--muted); margin-bottom: 10px; }
+    .levels {
+      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
+      background: #0d1117; border-radius: 6px; padding: 8px; margin-top: 10px; text-align: center;
+    }
+    .levels .lbl { font-size: 10px; color: var(--muted); }
+    .levels .val { font-size: 14px; font-weight: 700; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #21262d; white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+    .log-wrap { max-height: 280px; overflow-y: auto; }
+    .status-line { font-size: 12px; color: var(--muted); margin-top: 6px; }
+	.rationale-row td {
+      background: #0d1117;
+      padding: 5px 10px 8px 14px;
+      font-size: 11.5px;
+      color: var(--muted);
+      white-space: normal;
+      border-bottom: 1px solid #30363d;
+    }
+    .rat-wrap { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .rat-trigger { color: var(--text); font-weight: 500; margin-right: 4px; }
+    .chip {
+      padding: 2px 7px; border-radius: 4px; font-size: 11px;
+      background: #161b22; border: 1px solid var(--border);
+    }
+    .chip.pos { border-color: rgba(46,160,67,0.55); color: #7ee787; }
+    .chip.neg { border-color: rgba(210,153,34,0.55); color: #f2cc60; }
+	.fb-bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; }
+    .fb-bar input, .fb-bar select {
+      background: #161b22; color: var(--text); border: 1px solid var(--border);
+      border-radius: 4px; padding: 3px 7px; font-size: 11px;
+    }
+    .fb-bar button { padding: 3px 8px; font-size: 11px; }
+    .fb-btn-veto { border-color: var(--red); color: #ffa198; }
+    .fb-btn-ok { border-color: var(--green); color: #7ee787; }
+    .veto-warn {
+      display: inline-block; margin-top: 5px; padding: 3px 8px; border-radius: 4px;
+      background: rgba(248,81,73,0.18); border: 1px solid var(--red); color: #ffa198;
+      font-size: 11px; font-weight: 600;
+    }
+	.news-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 14px 20px;
+      border-radius: 10px;
+      margin-bottom: 14px;
+      font-weight: 700;
+      letter-spacing: 0.3px;
+      animation: newsPulse 1.4s infinite;
+    }
+    .news-banner.impact-red {
+      background: #b91c1c;
+      border: 2px solid #fca5a5;
+      color: #ffffff;
+    }
+    .news-banner.impact-orange {
+      background: #c2410c;
+      border: 2px solid #fdba74;
+      color: #ffffff;
+    }
+    .news-banner.impact-yellow {
+      background: #eab308;
+      border: 2px solid #fef08a;
+      color: #111827;
+    }
+    .news-banner .nb-left { font-size: 16px; }
+    .news-banner .nb-sub { font-size: 12px; opacity: 0.92; font-weight: 600; margin-top: 2px; }
+    .news-banner .nb-timer { font-size: 24px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    @keyframes newsPulse {
+      0%, 100% { box-shadow: 0 0 0 0 rgba(255,255,255,0.28); }
+      50% { box-shadow: 0 0 18px 3px rgba(255,255,255,0.22); }
+    }
+    .news-next-bar {
+      display: flex; align-items: center; justify-content: space-between;
+      background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+      padding: 7px 14px; margin-bottom: 14px; font-size: 12.5px; color: var(--muted);
+    }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+    .dot.red { background: #ef4444; }
+    .dot.orange { background: #f97316; }
+    .dot.yellow { background: #eab308; }
+	:root {
+      --brand-green: #082a18;
+      --brand-gold: #e6c35c;
+      --brand-gold-dim: rgba(230, 195, 92, 0.35);
+    }
+    .topbar {
+      border-top: 2px solid var(--brand-gold-dim);
+      background: linear-gradient(90deg, #0b2417 0%, var(--card) 38%);
+    }
+    .brand-lockup {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand-logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 9px;
+      border: 1px solid var(--brand-gold-dim);
+      background: var(--brand-green);
+      object-fit: cover;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 19px;
+      font-weight: 800;
+      letter-spacing: 1.4px;
+      background: linear-gradient(135deg, #fff1b8 0%, #e6c35c 50%, #b8861e 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      line-height: 1.1;
+    }
+    .brand-sub {
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 1.6px;
+      color: #8fb89f;
+      text-transform: uppercase;
+      margin-top: 2px;
+    }
+  </style>
+</head>
+<body>
+
+  <div class="topbar">
+    <div class="brand-lockup">
+      <img src="/static/feruza_logo.png" alt="Feruza Logo" class="brand-logo" />
+      <div>
+        <div class="brand-title">FERUZA</div>
+        <div class="brand-sub">NQ Quant Copilot</div>
+        <div class="status-line" id="statusLine">Connecting to sidecar...</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <span class="badge" id="clockBadge">--:--:-- ET</span>
+      <span class="badge" id="windowBadge">OFF-WINDOW</span>
+      <span class="badge" id="sizingBadge">ATR: --</span>
+      <span class="badge" id="modeBadge">IDLE</span>
+    </div>
+    <div class="controls">
+      <button onclick="loadReplayDays()">Load Replay Days</button>
+      <select id="daySelect"><option value="">Select Lockbox Day...</option></select>
+      <select id="speedSelect">
+        <option value="2">2x</option>
+        <option value="5" selected>5x</option>
+        <option value="15">15x</option>
+        <option value="30">30x</option>
+      </select>
+      <button class="primary" onclick="startReplay()">Replay</button>
+      <button onclick="stopReplay()">Stop</button>
+      <button id="muteBtn" onclick="toggleMute()">Sound: ON</button>
+    </div>
+  </div>
+
+  <div id="newsBanner" class="news-banner">
+    <div>
+      <div class="nb-left" id="nbTitle">USD NEWS WARNING</div>
+      <div class="nb-sub" id="nbSub">Prop account blackout window (-3m to +2m) — Alerts suppressed</div>
+    </div>
+    <div class="nb-timer" id="nbTimer">03:00</div>
+  </div>
+
+  <div id="newsNextBar" class="news-next-bar">
+    <div id="nbNextText">Loading USD economic calendar...</div>
+    <div id="nbNextCountdown" style="font-variant-numeric: tabular-nums;"></div>
+  </div>
+  
+  <div class="grid-top">
+    <div class="card">
+      <h3>Live NQ Market &amp; Microstructure</h3>
+      <div class="metrics">
+        <div class="metric"><div class="lbl">NQ Close</div><div class="val" id="mClose">--</div></div>
+        <div class="metric"><div class="lbl">1m ATR (14)</div><div class="val" id="mAtr">--</div></div>
+        <div class="metric"><div class="lbl">VWAP Z-Score</div><div class="val" id="mVwapZ">--</div></div>
+        <div class="metric"><div class="lbl">5m Idx Align</div><div class="val" id="mAlign">--</div></div>
+        <div class="metric"><div class="lbl">Globex VWAP</div><div class="val" id="mVwap">--</div></div>
+        <div class="metric"><div class="lbl">5m EMA 9</div><div class="val" id="mEma9">--</div></div>
+        <div class="metric"><div class="lbl">NQ 15s Delta</div><div class="val" id="mNqDlt">--</div></div>
+        <div class="metric"><div class="lbl">ES 15m Delta</div><div class="val" id="mEsDlt">--</div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>Regime Engine v2 — <span id="domRegime" style="color:var(--text);">--</span></h3>
+      <div class="bar-row">
+        <div class="bar-lbl">CHOP</div>
+        <div class="bar-track"><div class="bar-fill" id="barChop" style="width:0%; background:var(--amber);"></div></div>
+        <div class="bar-val" id="valChop">0%</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-lbl">TREND UP</div>
+        <div class="bar-track"><div class="bar-fill" id="barUp" style="width:0%; background:var(--green);"></div></div>
+        <div class="bar-val" id="valUp">0%</div>
+      </div>
+      <div class="bar-row">
+        <div class="bar-lbl">TREND DOWN</div>
+        <div class="bar-track"><div class="bar-fill" id="barDown" style="width:0%; background:var(--red);"></div></div>
+        <div class="bar-val" id="valDown">0%</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-specs" id="specGrid"></div>
+
+  <div class="card">
+    <div class="log-header">
+      <h3>Active Alert Log (Window-Filtered &amp; >= p75 Threshold)</h3>
+      <div class="stats-bar">
+        <span class="badge green" id="statTp">TP: 0</span>
+        <span class="badge red" id="statSl">SL: 0</span>
+        <span class="badge amber" id="statTo">TO: 0</span>
+        <span class="badge blue" id="statOpen">OPEN: 0</span>
+        <span class="badge" id="statNetR">Actionable Net R: +0.00R</span>
+      </div>
+    </div>
+    <div class="log-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Time ET</th><th>Grade</th><th>Tier</th><th>Specialist</th><th>Side</th>
+            <th>Pct</th><th>Entry</th><th>Stop</th><th>Target</th>
+            <th>Outcome</th><th>Exit Px</th><th>Exit Time</th><th>Net R</th>
+          </tr>
+        </thead>
+        <tbody id="alertBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <script>
+    let muted = false;
+    const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+
+    function playChime(isAPlus, isLong) {
+      if (muted) return;
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = isAPlus ? "triangle" : "sine";
+      osc.frequency.value = isLong ? (isAPlus ? 880 : 660) : (isAPlus ? 520 : 420);
+      gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.35);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(); osc.stop(audioCtx.currentTime + 0.35);
+    }
+
+    function toggleMute() {
+      muted = !muted;
+      document.getElementById("muteBtn").textContent = muted ? "Sound: OFF" : "Sound: ON";
+    }
+
+    async function loadReplayDays() {
+      document.getElementById("statusLine").textContent = "Loading Parquet replay cache (takes ~15s once)...";
+      const res = await fetch("/api/replay/days");
+      const data = await res.json();
+      const sel = document.getElementById("daySelect");
+      sel.innerHTML = "";
+      data.days.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d; opt.textContent = d;
+        sel.appendChild(opt);
+      });
+      document.getElementById("statusLine").textContent = `Loaded ${data.days.length} Lockbox days. Pick a day and click Replay.`;
+    }
+
+    async function startReplay() {
+      const day = document.getElementById("daySelect").value;
+      if (!day) { alert("Click 'Load Replay Days' and select a day first."); return; }
+      const speed = document.getElementById("speedSelect").value;
+      document.getElementById("alertBody").innerHTML = "";
+      updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0 });
+      await fetch(`/api/replay/start?day=${encodeURIComponent(day)}&speed=${speed}`, { method: "POST" });
+    }
+
+    async function stopReplay() {
+      await fetch("/api/replay/stop", { method: "POST" });
+    }
+
+    function tierClass(tier) {
+      if (tier === "LIVE") return "green";
+      if (tier === "CONDITIONAL") return "amber";
+      return "red";
+    }
+
+    function outcomeBadge(a) {
+      if (a.status === "TP HIT") return `<span class="badge green">TP HIT</span>`;
+      if (a.status === "SL HIT") return `<span class="badge red">SL HIT</span>`;
+      if (a.status === "TIMEOUT" || a.status === "EOD") return `<span class="badge amber">${a.status}</span>`;
+      return `<span class="badge blue">OPEN (${a.bars_elapsed}/${a.horizon_bars}m)</span>`;
+    }
+
+    function formatNetR(a) {
+      const val = Number(a.net_r || 0);
+      const sign = val >= 0 ? "+" : "";
+      const txt = `${sign}${val.toFixed(2)}R`;
+      if (a.status === "OPEN") {
+        return `<span style="color:var(--muted);">${txt} (live)</span>`;
+      }
+      const col = val >= 0 ? "#7ee787" : "#ffa198";
+      return `<span style="color:${col}; font-weight:700;">${txt}</span>`;
+    }
+
+    function renderAlertRowInner(a) {
+      return `
+        <td>${a.time_et}</td>
+        <td><span class="badge ${a.grade === 'A+' ? 'green' : 'blue'}">${a.grade}</span></td>
+        <td><span class="badge ${tierClass(a.tier)}">${a.tier}</span></td>
+        <td><b>${a.specialist}</b></td>
+        <td style="color:${a.side === 'LONG' ? '#7ee787' : '#ffa198'}; font-weight:700;">${a.side}</td>
+        <td>${a.pct_rank}%</td>
+        <td>${a.entry_px}</td>
+        <td style="color:var(--red);">${a.stop_px}</td>
+        <td style="color:var(--green);">${a.tgt_px}</td>
+        <td>${outcomeBadge(a)}</td>
+        <td>${a.exit_px !== null ? a.exit_px : "--"}</td>
+        <td>${a.exit_time_et !== null ? a.exit_time_et : "--"}</td>
+        <td>${formatNetR(a)}</td>`;
+    }
+
+	function renderRationaleInner(a) {
+      const r = a.rationale || {};
+      const sideBorder = a.side === "LONG" ? "var(--green)" : "var(--red)";
+      const posChips = (r.drivers || [])
+        .map(d => `<span class="chip pos">+ ${d.label}: <b>${d.val}</b></span>`)
+        .join("");
+      const negChips = (r.cautions || [])
+        .map(c => `<span class="chip neg">- ${c.label}: <b>${c.val}</b></span>`)
+        .join("");
+
+      const vm = a.veto_match
+        ? `<div class="veto-warn">⚠ ${vm.similarity}% MATCH TO PAST VETO [${vm.tag}] (${vm.ref_time}, ${vm.ref_outcome}): "${vm.note || 'No note'}"</div>`
+        : "";
+
+      const fbHtml = a.feedback
+        ? `<div class="fb-bar"><span class="badge ${a.feedback.vote === 'VETO' ? 'red' : 'green'}">SAVED: ${a.feedback.vote} (${a.feedback.tag})</span> <span>${a.feedback.note}</span></div>`
+        : `<div class="fb-bar" id="fb-box-${a.id}">
+            <select id="fb-tag-${a.id}">
+              <option value="Bear EMA Stack">Bear EMA Stack</option>
+              <option value="Bull EMA Stack">Bull EMA Stack</option>
+              <option value="Fake-Out">Fake-Out</option>
+              <option value="No ES/YM Confirm">No ES/YM Confirm</option>
+              <option value="Clean Confluence">Clean Confluence</option>
+              <option value="Other">Other</option>
+            </select>
+            <input id="fb-note-${a.id}" type="text" placeholder="Why pass or take?" style="width:220px;" />
+            <button class="fb-btn-veto" onclick="sendFeedback(${a.id}, 'VETO')">Veto</button>
+            <button class="fb-btn-ok" onclick="sendFeedback(${a.id}, 'APPROVE')">Approve</button>
+          </div>`;
+
+      return `
+        <td colspan="13" style="border-left: 3px solid ${sideBorder};">
+          <div class="rat-wrap">
+            <span class="rat-trigger">${r.trigger_text || ""}</span>
+            ${posChips}
+            ${negChips}
+          </div>
+          ${vm}
+          ${fbHtml}
+        </td>`;
+    }
+
+    async function sendFeedback(alertId, vote) {
+      const tag = document.getElementById(`fb-tag-${alertId}`).value;
+      const note = document.getElementById(`fb-note-${alertId}`).value;
+      const res = await fetch(`/api/alert/${alertId}/feedback`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ vote, tag, note }),
+      });
+      if (res.ok) {
+        const box = document.getElementById(`fb-box-${alertId}`);
+        if (box) {
+          box.innerHTML = `<span class="badge ${vote === 'VETO' ? 'red' : 'green'}">SAVED: ${vote} (${tag})</span> <span>${note}</span>`;
+        }
+      }
+    }
+	
+    function appendAlerts(alerts) {
+      const tbody = document.getElementById("alertBody");
+      alerts.forEach(a => {
+        if (a.tier !== "SHADOW") playChime(a.grade === "A+", a.side === "LONG");
+        const trMain = document.createElement("tr");
+        trMain.id = `alert-row-${a.id}`;
+        trMain.innerHTML = renderAlertRowInner(a);
+
+        const trRat = document.createElement("tr");
+        trRat.id = `alert-rat-${a.id}`;
+        trRat.className = "rationale-row";
+        trRat.innerHTML = renderRationaleInner(a);
+
+        // Prepend rationale first, then main row so main row sits directly above rationale
+        tbody.prepend(trRat);
+        tbody.prepend(trMain);
+      });
+    }
+	
+    function applyAlertUpdates(updates) {
+      updates.forEach(a => {
+        const tr = document.getElementById(`alert-row-${a.id}`);
+        if (tr) tr.innerHTML = renderAlertRowInner(a);
+      });
+    }
+
+    function updateSessionStats(st) {
+      if (!st) return;
+      document.getElementById("statTp").textContent = `TP: ${st.tp}`;
+      document.getElementById("statSl").textContent = `SL: ${st.sl}`;
+      document.getElementById("statTo").textContent = `TO: ${st.to}`;
+      document.getElementById("statOpen").textContent = `OPEN: ${st.open}`;
+      const rVal = Number(st.live_net_r || 0);
+      const sign = rVal >= 0 ? "+" : "";
+      const rEl = document.getElementById("statNetR");
+      rEl.textContent = `Actionable Net R: ${sign}${rVal.toFixed(2)}R`;
+      rEl.className = "badge " + (rVal > 0 ? "green" : (rVal < 0 ? "red" : ""));
+    }
+
+    function renderSpecialists(specs) {
+      const grid = document.getElementById("specGrid");
+      grid.innerHTML = "";
+      Object.values(specs).forEach(s => {
+        const fireCls = s.is_alert ? (s.side === "LONG" ? "alert-fire" : "alert-short") : "";
+        const fillCol = s.pct_rank >= 85 ? "var(--green)" : (s.pct_rank >= 75 ? "var(--blue)" : "#484f58");
+        const trigBadge = s.triggered
+          ? `<span class="badge ${s.side === 'LONG' ? 'green' : 'red'}">TRIGGERED</span>`
+          : `<span class="badge">WAITING</span>`;
+        const gradeBadge = s.is_a_plus
+          ? `<span class="badge green">A+ SIGNAL</span>`
+          : (s.is_alert ? `<span class="badge blue">ALERT</span>` : "");
+
+        grid.innerHTML += `
+          <div class="card spec-card ${fireCls}">
+            <div class="spec-header">
+              <span class="spec-title">${s.title}</span>
+              <span class="badge ${tierClass(s.tier)}">${s.tier}</span>
+            </div>
+            <div class="spec-note">${s.note}</div>
+            <div style="display:flex; gap:6px; margin-bottom:10px;">
+              <span class="badge">${s.side}</span>
+              ${trigBadge} ${gradeBadge}
+            </div>
+            <div class="bar-row">
+              <div class="bar-lbl">OOF Pct</div>
+              <div class="bar-track"><div class="bar-fill" style="width:${s.pct_rank}%; background:${fillCol};"></div></div>
+              <div class="bar-val">${s.pct_rank}%</div>
+            </div>
+            <div style="font-size:11px; color:var(--muted);">
+              Score: <b>${s.raw_score}</b> | Alert >= ${s.thr_alert} | A+ >= ${s.thr_a_plus}
+            </div>
+            <div class="levels">
+              <div><div class="lbl">ENTRY</div><div class="val">${s.entry_px}</div></div>
+              <div><div class="lbl">STOP (${s.stop_atr} ATR)</div><div class="val" style="color:var(--red);">${s.stop_px}</div></div>
+              <div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>
+            </div>
+          </div>`;
+      });
+    }
+
+	let newsEvents = [];
+    let newsPreWarnSec = 180;
+    let newsPostClearSec = 120;
+    let lastWarnedNewsId = null;
+    let wasInNewsBlackout = false;
+
+    function playNewsChime(color) {
+      if (muted) return;
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      const notes = color === "red" ? [880, 660, 880] : (color === "orange" ? [740, 587] : [622, 523]);
+      notes.forEach((freq, i) => {
+        const t = audioCtx.currentTime + i * 0.16;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "triangle";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.18, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.14);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(t); osc.stop(t + 0.15);
+      });
+    }
+
+    function playAllClearChime() {
+      if (muted) return;
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      [523, 659].forEach((freq, i) => {
+        const t = audioCtx.currentTime + i * 0.14;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(0.12, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.18);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(t); osc.stop(t + 0.2);
+      });
+    }
+
+    function fmtMMSS(totalSec) {
+      const s = Math.max(0, Math.floor(totalSec));
+      const m = Math.floor(s / 60);
+      const r = s % 60;
+      return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+    }
+
+    async function fetchNewsSchedule() {
+      try {
+        const res = await fetch("/api/news");
+        const data = await res.json();
+        newsEvents = data.events || [];
+        newsPreWarnSec = data.pre_warn_sec || 180;
+        newsPostClearSec = data.post_clear_sec || 120;
+        tickNewsBanner();
+      } catch (e) {
+        document.getElementById("nbNextText").textContent = "USD Calendar unavailable (offline/throttled).";
+      }
+    }
+
+    function tickNewsBanner() {
+      const nowMs = Date.now();
+      const banner = document.getElementById("newsBanner");
+      const nextBar = document.getElementById("newsNextBar");
+
+      // Find any active event inside [-3m, +2m]
+      let active = null;
+      let nextEv = null;
+      for (const ev of newsEvents) {
+        const deltaSec = (ev.epoch_ms - nowMs) / 1000;
+        if (deltaSec <= newsPreWarnSec && deltaSec >= -newsPostClearSec) {
+          if (!active || ev.rank > active.rank) active = { ...ev, deltaSec };
+        } else if (deltaSec > newsPreWarnSec && !nextEv) {
+          nextEv = { ...ev, deltaSec };
+        }
+      }
+
+      if (active) {
+        banner.style.display = "flex";
+        banner.className = `news-banner impact-${active.color}`;
+        nextBar.style.display = "none";
+
+        const impLabel = active.impact.toUpperCase();
+        document.getElementById("nbTitle").textContent =
+          `USD ${impLabel} NEWS (${active.time_et}): ${active.summary}`;
+
+        if (active.deltaSec > 0) {
+          document.getElementById("nbSub").textContent =
+            "NO TRADING — Prop blackout active (-3m to +2m). Specialist alerts paused.";
+          document.getElementById("nbTimer").textContent = `IN ${fmtMMSS(active.deltaSec)}`;
+        } else {
+          const clearIn = newsPostClearSec + active.deltaSec;
+          document.getElementById("nbSub").textContent =
+            `RELEASED (+${fmtMMSS(-active.deltaSec)}) — Stay flat until blackout clears.`;
+          document.getElementById("nbTimer").textContent = `CLEAR IN ${fmtMMSS(clearIn)}`;
+        }
+
+        if (lastWarnedNewsId !== active.id) {
+          playNewsChime(active.color);
+          lastWarnedNewsId = active.id;
+        }
+        wasInNewsBlackout = true;
+      } else {
+        if (wasInNewsBlackout) {
+          playAllClearChime();
+          wasInNewsBlackout = false;
+        }
+        banner.style.display = "none";
+        nextBar.style.display = "flex";
+
+        if (nextEv) {
+          const hrs = Math.floor(nextEv.deltaSec / 3600);
+          const mins = Math.floor((nextEv.deltaSec % 3600) / 60);
+          const cdText = hrs > 0 ? `in ${hrs}h ${mins}m` : `in ${mins}m`;
+          document.getElementById("nbNextText").innerHTML =
+            `<span class="dot ${nextEv.color}"></span><b>Next USD News:</b> ${nextEv.day_time_et} — ${nextEv.summary} (${nextEv.impact})`;
+          document.getElementById("nbNextCountdown").textContent = cdText;
+        } else {
+          document.getElementById("nbNextText").textContent = "No more scheduled USD events remaining this week.";
+          document.getElementById("nbNextCountdown").textContent = "";
+        }
+      }
+    }
+
+    fetchNewsSchedule();
+    setInterval(tickNewsBanner, 1000);
+    setInterval(fetchNewsSchedule, 10 * 60 * 1000);
+
+    function connectWS() {
+      const ws = new WebSocket(`ws://${location.host}/ws/ui`);
+      ws.onmessage = (ev) => {
+        const msg = JSON.parse(ev.data);
+        if (msg.type === "status") {
+          document.getElementById("statusLine").textContent = msg.message;
+          return;
+        }
+        if (msg.type === "alert_updates_only") {
+          if (msg.alert_updates) applyAlertUpdates(msg.alert_updates);
+          if (msg.session_stats) updateSessionStats(msg.session_stats);
+          return;
+        }
+        if (msg.type === "bar_update") {
+          document.getElementById("clockBadge").textContent = msg.time_et;
+          const wb = document.getElementById("windowBadge");
+          wb.textContent = msg.window_label;
+          wb.className = "badge " + (msg.in_window ? "green" : "");
+
+          const sb = document.getElementById("sizingBadge");
+          sb.textContent = `${msg.market.sizing_mode} (ATR ${msg.market.atr_14})`;
+          sb.className = "badge " + (msg.market.atr_14 < 30 ? "green" : "amber");
+
+          const mb = document.getElementById("modeBadge");
+          mb.textContent = msg.mode;
+          mb.className = "badge " + (msg.mode === "LIVE_NT8" ? "green" : "blue");
+
+          document.getElementById("mClose").textContent = msg.market.close;
+          document.getElementById("mAtr").textContent = msg.market.atr_14;
+          document.getElementById("mVwapZ").textContent = msg.market.vwap_z;
+          document.getElementById("mAlign").textContent = msg.market.idx_align_5m;
+          document.getElementById("mVwap").textContent = msg.market.vwap;
+          document.getElementById("mEma9").textContent = msg.market.ema9_5m;
+          document.getElementById("mNqDlt").textContent = msg.market.nq_dlt_15s;
+          document.getElementById("mEsDlt").textContent = msg.market.es_dlt_15m;
+
+          document.getElementById("domRegime").textContent = msg.regime.dominant;
+          document.getElementById("barChop").style.width = msg.regime.p_chop + "%";
+          document.getElementById("valChop").textContent = msg.regime.p_chop + "%";
+          document.getElementById("barUp").style.width = msg.regime.p_trend_up + "%";
+          document.getElementById("valUp").textContent = msg.regime.p_trend_up + "%";
+          document.getElementById("barDown").style.width = msg.regime.p_trend_down + "%";
+          document.getElementById("valDown").textContent = msg.regime.p_trend_down + "%";
+
+          renderSpecialists(msg.specialists);
+          if (msg.alert_updates && msg.alert_updates.length > 0) applyAlertUpdates(msg.alert_updates);
+          if (msg.alerts && msg.alerts.length > 0) appendAlerts(msg.alerts);
+          if (msg.session_stats) updateSessionStats(msg.session_stats);
+        }
+      };
+      ws.onclose = () => {
+        document.getElementById("statusLine").textContent = "Disconnected. Reconnecting in 2s...";
+        setTimeout(connectWS, 2000);
+      };
+    }
+
+    connectWS();
+  </script>
+</body>
+</html>

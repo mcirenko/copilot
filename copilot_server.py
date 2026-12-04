@@ -1,0 +1,892 @@
+r"""
+Live Trading Copilot Sidecar Server & Replay Engine (Phase 5B — Outcome Tracking)
+=================================================================================
+
+Design Decisions & Changes from Previous Version:
+* Real-Time Alert Outcome Tracker (`AlertTracker`):
+  - Assigns every triggered alert a unique `id` and tracks it across subsequent
+    1-minute bars in both Historical Replay and Live NT8 modes.
+  - Evaluates each bar's `high`, `low`, and `close` against `stop_px` and `tgt_px`.
+  - Uses the exact conservative Phase 4 barrier rules:
+      1. If both SL and TP are touched in the same 1-minute bar -> `SL HIT`.
+      2. If only TP is touched -> `TP HIT` (`+target_atr / stop_atr - friction_r`).
+      3. If neither is touched within `horizon_bars` (15m) -> `TIMEOUT`
+         (mark-to-market exit at bar close minus 2-tick slippage).
+      4. If replay ends while an alert is still open -> `EOD` mark-to-market.
+  - Streams live `bars_elapsed` and floating `unrealized_r` while `OPEN` so
+    rows update in place in the browser without duplicating entries.
+* Session Performance Rollup (`session_stats`):
+  - Computes running `TP`, `SL`, `TIMEOUT`, `OPEN` counts and cumulative
+    realized `Net R` for actionable (`LIVE` + `CONDITIONAL`) alerts vs. all   
+    alerts (including `SHADOW`).
+* Preserved Core Architecture:
+  - Single-process FastAPI + Uvicorn on Port 8000 (`GET /`, `WS /ws/ui`,
+    `WS /ws/nt8`), zero-skew Parquet Replay, OOF percentile normalization,
+    and raw `r " " "` docstrings throughout.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+import joblib
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse
+import uvicorn
+from live_feature_engine import LiveFeatureEngine
+from news_calendar import NewsCalendarManager
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+# Reuse verified Phase 3 & Phase 4 pipelines for zero-skew Historical Replay
+from train_regime_v2 import load_and_join_data, engineer_features
+from train_trend_specialists_v3 import add_v3_features
+from validate_fresh_breaks import add_fresh_break_triggers
+from optimize_fresh_breaks import score_model
+from optimize_mean_reversion import add_mr_features_and_triggers
+
+BASE_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot")
+DATA_DIR = BASE_DIR / "data"
+BUNDLE_PATH = DATA_DIR / "copilot_live_bundle.joblib"
+DASHBOARD_PATH = BASE_DIR / "dashboard.html"
+
+# Honest deployment status badges derived from full-year OOF calibration
+SPECIALIST_META = {
+    "short_fb_stop1.0": {
+        "title": "Short Fresh Break",
+        "side": "SHORT",
+        "tier": "LIVE",
+        "note": "Primary verified edge (+0.072R OOF / +0.094R Lockbox)",
+        "trigger_col": "short_fb",
+    },
+    "long_mr_stop1.5": {
+        "title": "Long VWAP Mean-Rev",
+        "side": "LONG",
+        "tier": "CONDITIONAL",
+        "note": "Favor ATR < 30 / Chop or A+ (>=p85)",
+        "trigger_col": "long_mr",
+    },
+    "short_mr_stop1.5": {
+        "title": "Short VWAP Mean-Rev",
+        "side": "SHORT",
+        "tier": "SHADOW",
+        "note": "Paper-observe only (-0.047R full-year OOF)",
+        "trigger_col": "short_mr",
+    },
+}
+
+
+import csv
+from pydantic import BaseModel
+
+FEEDBACK_LOG_PATH = DATA_DIR / "feedback_episodes.jsonl"
+ALERTS_CSV_PATH = DATA_DIR / "live_alerts_log.csv"
+
+
+class FeedbackRequest(BaseModel):
+    vote: str          # "VETO" or "APPROVE"
+    tag: str = ""      # e.g., "Bear EMA Stack", "Fake-Out"
+    note: str = ""
+
+
+class FeedbackStore:
+    r"""
+    Persists human-in-the-loop alert feedback (with full 137-feature snapshots)
+    to `data/feedback_episodes.jsonl` and checks live alerts against past VETO
+    fingerprints using cosine similarity in each specialist's scaled feature space.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.episodes: list[dict[str, Any]] = []
+        self._load()
+
+    def _load(self) -> None:
+        if not self.path.exists():
+            return
+        with self.path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line:
+                    try:
+                        self.episodes.append(json.loads(line))
+                    except Exception:
+                        pass
+
+    def save_episode(self, episode: dict[str, Any]) -> None:
+        self.episodes.append(episode)
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(episode) + "\n")
+
+    def find_veto_match(
+        self,
+        spec_key: str,
+        spec: dict[str, Any],
+        X_spec: pd.DataFrame,
+        min_sim: float = 0.72,
+    ) -> dict[str, Any] | None:
+        r"""Compare current bar against saved VETO episodes for the same specialist."""
+        vetoes = [
+            e for e in self.episodes
+            if e.get("vote") == "VETO" and e.get("spec_key") == spec_key and e.get("features")
+        ]
+        if not vetoes:
+            return None
+
+        model = spec["model"]
+        feats = spec["features"]
+        if not hasattr(model, "named_steps"):
+            return None
+
+        try:
+            prep = model[:-1]  # Imputer + RobustScaler from the trained pipeline
+            cur_vec = np.asarray(prep.transform(X_spec), dtype=float).ravel()
+            cur_norm = np.linalg.norm(cur_vec)
+            if cur_norm < 1e-9:
+                return None
+
+            best_sim = -1.0
+            best_ep = None
+            for ep in vetoes:
+                ep_df = pd.DataFrame(
+                    [[ep["features"].get(f, np.nan) for f in feats]],
+                    columns=feats,
+                )
+                ep_vec = np.asarray(prep.transform(ep_df), dtype=float).ravel()
+                ep_norm = np.linalg.norm(ep_vec)
+                if ep_norm < 1e-9:
+                    continue
+                sim = float(np.dot(cur_vec, ep_vec) / (cur_norm * ep_norm))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_ep = ep
+
+            if best_ep is not None and best_sim >= min_sim:
+                return {
+                    "similarity": round(best_sim * 100, 1),
+                    "tag": best_ep.get("tag", "VETO"),
+                    "note": best_ep.get("note", ""),
+                    "ref_time": f"{best_ep.get('trading_day', '')} {best_ep.get('time_et', '')}".strip(),
+                    "ref_outcome": best_ep.get("outcome", "UNKNOWN"),
+                }
+        except Exception:
+            return None
+        return None
+
+app = FastAPI(title="NQ Quant Copilot Sidecar")
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def round_tick(price: float, tick: float = 0.25) -> float:
+    r"""Round an NQ price to the nearest 0.25-point tick."""
+    return round(round(price / tick) * tick, 2)
+
+
+def safe_float(val: Any, default: float = 0.0) -> float:
+    r"""Convert numpy/pandas scalars to finite JSON-safe floats."""
+    try:
+        f = float(val)
+        return f if np.isfinite(f) else default
+    except Exception:
+        return default
+
+
+class AlertTracker:
+    r"""
+    Tracks active and completed alerts bar-by-bar using conservative
+    triple-barrier rules (SL priority on same-bar touch, 15m timeout,
+    and 2-tick slippage deduction).
+    """
+
+    def __init__(self, slippage_pts: float = 0.50):
+        self.slippage_pts = slippage_pts
+        self.reset()
+
+    def reset(self) -> None:
+        r"""Clear tracked alerts when starting a new replay or trading session."""
+        self.next_id: int = 1
+        self.alerts: list[dict[str, Any]] = []
+        self.snapshots: dict[int, dict[str, float]] = {}
+
+    def register(self, alert: dict[str, Any], feature_snapshot: dict[str, float] | None = None) -> dict[str, Any]:
+        record = {
+            **alert,
+            "id": self.next_id,
+            "bars_elapsed": 0,
+            "status": "OPEN",
+            "exit_px": None,
+            "exit_time_et": None,
+            "net_r": 0.0,
+            "feedback": None,
+        }
+        if feature_snapshot is not None:
+            self.snapshots[record["id"]] = feature_snapshot
+        self.next_id += 1
+        self.alerts.append(record)
+        return record
+        
+    def update_on_bar(self, high_px: float, low_px: float, close_px: float, time_str: str) -> list[dict[str, Any]]:
+        r"""
+        Advance all OPEN alerts by one 1-minute bar. Returns the list of
+        alert records whose state changed (either floating R update or resolved).
+        """
+        updated = []
+        for a in self.alerts:
+            if a["status"] != "OPEN":
+                continue
+
+            a["bars_elapsed"] += 1
+            stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
+            friction_r = self.slippage_pts / stop_dist
+            reward_r = a["target_atr"] / a["stop_atr"]
+
+            if a["side"] == "LONG":
+                sl_hit = low_px <= a["stop_px"]
+                tp_hit = high_px >= a["tgt_px"]
+                mtm_r = (close_px - a["entry_px"]) / stop_dist
+            else:
+                sl_hit = high_px >= a["stop_px"]
+                tp_hit = low_px <= a["tgt_px"]
+                mtm_r = (a["entry_px"] - close_px) / stop_dist
+
+            # Conservative tie-break: same-bar SL + TP touch counts as SL HIT
+            if sl_hit:
+                a["status"] = "SL HIT"
+                a["exit_px"] = a["stop_px"]
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(-1.0 - friction_r, 3)
+            elif tp_hit:
+                a["status"] = "TP HIT"
+                a["exit_px"] = a["tgt_px"]
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(reward_r - friction_r, 3)
+            elif a["bars_elapsed"] >= a["horizon_bars"]:
+                a["status"] = "TIMEOUT"
+                a["exit_px"] = round_tick(close_px)
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(mtm_r - friction_r, 3)
+            else:
+                # Still open: track live floating R (net of friction)
+                a["net_r"] = round(mtm_r - friction_r, 3)
+
+            updated.append(dict(a))
+        return updated
+
+    def close_remaining_eod(self, close_px: float, time_str: str) -> list[dict[str, Any]]:
+        r"""Mark-to-market any alerts still OPEN when a historical replay finishes."""
+        closed = []
+        for a in self.alerts:
+            if a["status"] != "OPEN":
+                continue
+            stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
+            friction_r = self.slippage_pts / stop_dist
+            mtm_r = (
+                (close_px - a["entry_px"]) / stop_dist
+                if a["side"] == "LONG"
+                else (a["entry_px"] - close_px) / stop_dist
+            )
+            a["status"] = "EOD"
+            a["exit_px"] = round_tick(close_px)
+            a["exit_time_et"] = time_str
+            a["net_r"] = round(mtm_r - friction_r, 3)
+            closed.append(dict(a))
+        return closed
+
+    def get_session_stats(self) -> dict[str, Any]:
+        r"""Summarize outcomes for actionable (non-SHADOW) alerts and all alerts."""
+        actionable = [a for a in self.alerts if a["tier"] != "SHADOW"]
+        closed_act = [a for a in actionable if a["status"] != "OPEN"]
+        return {
+            "tp": sum(1 for a in actionable if a["status"] == "TP HIT"),
+            "sl": sum(1 for a in actionable if a["status"] == "SL HIT"),
+            "to": sum(1 for a in actionable if a["status"] in ("TIMEOUT", "EOD")),
+            "open": sum(1 for a in actionable if a["status"] == "OPEN"),
+            "live_net_r": round(sum(a["net_r"] for a in closed_act), 2),
+            "total_alerts": len(self.alerts),
+        }
+
+    def _log_resolved(self, a: dict[str, Any]) -> None:
+        if a.get("mode") != "LIVE_NT8":
+            return
+        cols = [
+            "trading_day", "time_et", "spec_key", "specialist", "side", "tier",
+            "grade", "pct_rank", "entry_px", "stop_px", "tgt_px", "status",
+            "exit_px", "exit_time_et", "net_r", "atr_14", "regime",
+        ]
+        write_hdr = not ALERTS_CSV_PATH.exists()
+        with ALERTS_CSV_PATH.open("a", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cols)
+            if write_hdr:
+                w.writeheader()
+            w.writerow({c: a.get(c, "") for c in cols})
+
+
+class CopilotState:
+    r"""Holds loaded model bundle, alert tracker, UI sockets, and replay task state."""
+
+    def __init__(self):
+        self.bundle: dict[str, Any] = joblib.load(BUNDLE_PATH)
+        slip = float(self.bundle["config"].get("slippage_pts", 0.50))
+        self.tracker = AlertTracker(slippage_pts=slip)
+        self.ui_clients: set[WebSocket] = set()
+        self.replay_df: pd.DataFrame | None = None
+        self.replay_days: list[str] = []
+        self.replay_task: asyncio.Task | None = None
+        self.replay_running: bool = False
+        self.nt8_connected: bool = False
+        self.live_engine = LiveFeatureEngine()
+        self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
+        self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        r"""Push a JSON message to all connected browser dashboards."""
+        if not self.ui_clients:
+            return
+        msg = json.dumps(payload)
+        dead = []
+        for ws in list(self.ui_clients):
+            try:
+                await ws.send_text(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self.ui_clients.discard(ws)
+
+
+state = CopilotState()
+
+
+def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
+    r"""Check whether timestamp is inside 06:00-09:00 ET or 09:45-11:30 ET."""
+    mod = ts_et.hour * 60 + ts_et.minute
+    if 6 * 60 <= mod <= 9 * 60:
+        return True, "06:00-09:00 PRE-MARKET"
+    if 9 * 60 + 45 <= mod <= 11 * 60 + 30:
+        return True, "09:45-11:30 RTH MORNING"
+    return False, "OFF-WINDOW"
+
+
+FEATURE_LABELS = {
+    "vwap_z": "VWAP Z",
+    "abs_vwap_z": "|VWAP Z|",
+    "dist_to_vwap_atr": "Room to VWAP (ATR)",
+    "vwap_band_level": "VWAP Band",
+    "atr_14": "ATR(14)",
+    "atr_rel_30": "Rel ATR(30)",
+    "prob_chop": "P(Chop)",
+    "prob_trend_up": "P(Trend Up)",
+    "prob_trend_down": "P(Trend Down)",
+    "idx_align_5m": "5m Idx Align",
+    "idx_burst_align_15s": "15s Burst Align",
+    "bars_in_bull_stack": "Bull Stack Bars",
+    "bars_in_bear_stack": "Bear Stack Bars",
+    "body_ratio": "Candle Body %",
+    "upper_wick_ratio": "Upper Wick %",
+    "lower_wick_ratio": "Lower Wick %",
+    "close_pos_in_bar": "Close Pos",
+    "bar_range_atr": "Bar Range (ATR)",
+    "delta_div_long": "Long Delta Div",
+    "delta_div_short": "Short Delta Div",
+}
+
+
+def format_feature_label(feat: str) -> str:
+    r"""Convert raw model feature names into compact, readable dashboard labels."""
+    if feat in FEATURE_LABELS:
+        return FEATURE_LABELS[feat]
+    label = (
+        feat.replace("nq_b_", "NQ ")
+        .replace("es_b_", "ES ")
+        .replace("ym_b_", "YM ")
+        .replace("nq_m_", "NQ ")
+        .replace("es_m_", "ES ")
+        .replace("ym_m_", "YM ")
+        .replace("dlt_ratio_", "Delta ")
+        .replace("delta_ratio_", "Delta ")
+        .replace("dlt_accel_15s_vs_60s", "15s/60s Accel")
+        .replace("ntr_share_15s", "15s Tape Share")
+        .replace("large_ntr_", "Large Prints ")
+        .replace("spread_", "Spread ")
+        .replace("ema_spread_", "EMA Spread ")
+        .replace("_", " ")
+    )
+    return label.strip()
+
+
+def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec: pd.DataFrame) -> dict[str, Any]:
+    r"""
+    Build a human-readable trigger explanation plus exact per-feature linear
+    contributions (`scaled_x * coef`) showing why the specialist scored high.
+    """
+    # 1. Human-readable trigger context
+    if key == "short_fb_stop1.0":
+        bars = int(safe_float(row.get("bars_in_bear_stack", 1), 1))
+        fresh = int(safe_float(row.get("fresh_bear_5m_break", 0), 0))
+        fresh_txt = " + fresh 5m EMA9 break" if fresh else ""
+        trigger_text = f"MTF bear EMA stack (bar #{bars}){fresh_txt}; 5m align {int(safe_float(row.get('idx_align_5m', 0)))}"
+    elif key == "long_mr_stop1.5":
+        vz = safe_float(row.get("vwap_z", 0.0))
+        room = safe_float(row.get("dist_to_vwap_atr", 0.0))
+        div = " + 1s delta absorption" if int(safe_float(row.get("delta_div_long", 0))) else ""
+        trigger_text = f"VWAP {vz:+.2f}σ flush rejection (room {room:.1f} ATR){div}"
+    else:
+        vz = safe_float(row.get("vwap_z", 0.0))
+        room = safe_float(row.get("dist_to_vwap_atr", 0.0))
+        div = " + 1s delta absorption" if int(safe_float(row.get("delta_div_short", 0))) else ""
+        trigger_text = f"VWAP {vz:+.2f}σ pop rejection (room {room:.1f} ATR){div}"
+
+    drivers = []
+    cautions = []
+
+    # 2. Exact linear contributions for Pipeline(imp -> sc -> clf|reg)
+    model = spec["model"]
+    feats = spec["features"]
+    try:
+        if hasattr(model, "named_steps"):
+            est = model.named_steps.get("clf") or model.named_steps.get("reg")
+            if est is not None and hasattr(est, "coef_"):
+                z = X_spec.copy()
+                if "imp" in model.named_steps:
+                    z = model.named_steps["imp"].transform(z)
+                if "sc" in model.named_steps:
+                    z = model.named_steps["sc"].transform(z)
+                z_vec = np.asarray(z, dtype=float).ravel()
+                coef_vec = np.asarray(est.coef_, dtype=float).ravel()
+                contribs = z_vec * coef_vec
+
+                raw_vals = X_spec.iloc[0].values
+                order_pos = np.argsort(contribs)[::-1]
+                order_neg = np.argsort(contribs)
+
+                for idx in order_pos[:3]:
+                    if contribs[idx] > 1e-4:
+                        drivers.append({
+                            "label": format_feature_label(feats[idx]),
+                            "val": round(safe_float(raw_vals[idx]), 2),
+                            "impact": round(float(contribs[idx]), 3),
+                        })
+
+                for idx in order_neg[:2]:
+                    if contribs[idx] < -1e-4:
+                        cautions.append({
+                            "label": format_feature_label(feats[idx]),
+                            "val": round(safe_float(raw_vals[idx]), 2),
+                            "impact": round(float(contribs[idx]), 3),
+                        })
+    except Exception:
+        pass
+
+    return {
+        "trigger_text": trigger_text,
+        "drivers": drivers,
+        "cautions": cautions,
+    }
+
+
+def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
+    r"""
+    1. Advance any OPEN alerts against this bar's High/Low/Close.
+    2. Run Regime Engine v2 + all 3 Specialists on the current bar.
+    3. Register any newly triggered alerts and return the full dashboard payload.
+    """
+    row = row_df.iloc[0]
+    bundle = state.bundle
+    ts_et = pd.Timestamp(row["bar_end_et"])
+    time_hms = ts_et.strftime("%H:%M:%S")
+    in_window, window_label = get_window_status(ts_et)
+
+    close_px = safe_float(row["close"])
+    high_px = safe_float(row.get("high", close_px), close_px)
+    low_px = safe_float(row.get("low", close_px), close_px)
+    atr_14 = safe_float(row["atr_14"])
+    vwap = safe_float(row["vwap"])
+    vwap_z = safe_float(row["vwap_z"])
+    mini_cutoff = float(bundle["config"]["mini_atr_cutoff"])
+    sizing_mode = "MINIS (NQ)" if atr_14 < mini_cutoff else "MICROS (MNQ)"
+
+    # Step 1: Resolve/update previously opened alerts on this new bar
+    alert_updates = state.tracker.update_on_bar(high_px, low_px, close_px, time_hms)
+
+    # Step 2: Regime Engine v2 inference
+    reg_cfg = bundle["regime"]
+    reg_X = row_df[reg_cfg["features"]].replace([np.inf, -np.inf], np.nan)
+    reg_probs = reg_cfg["model"].predict_proba(reg_X)[0]
+    p_chop, p_up, p_down = float(reg_probs[0]), float(reg_probs[1]), float(reg_probs[2])
+
+    row_df = row_df.copy()
+    row_df["prob_chop"] = p_chop
+    row_df["prob_trend_up"] = p_up
+    row_df["prob_trend_down"] = p_down
+
+    reg_labels = ["CHOP", "TREND UP", "TREND DOWN"]
+    dominant_regime = reg_labels[int(np.argmax(reg_probs))]
+
+    # Step 3: Score all 3 verified Specialists & register new alerts
+    spec_results = {}
+    new_alerts = []
+
+    in_news_blackout, active_news = (
+        state.news.is_in_blackout(ts_et) if mode == "LIVE_NT8" else (False, None)
+    )
+    
+    for key, spec in bundle["specialists"].items():
+        meta = SPECIALIST_META[key]
+        triggered = bool(row.get(meta["trigger_col"], False))
+
+        X_spec = row_df[spec["features"]].replace([np.inf, -np.inf], np.nan)
+        raw_score = float(score_model(spec["model"], X_spec, spec["task"])[0])
+        pct_rank = float(np.interp(raw_score, spec["oof_quantiles"], spec["pct_grid"]))
+
+        is_alert = triggered and in_window and (not in_news_blackout) and (raw_score >= spec["thr_alert"])
+        is_a_plus = triggered and in_window and (not in_news_blackout) and (raw_score >= spec["thr_a_plus"])
+        
+        stop_dist = spec["stop_atr"] * atr_14
+        tgt_dist = spec["target_atr"] * atr_14
+        if meta["side"] == "LONG":
+            stop_px = round_tick(close_px - stop_dist)
+            tgt_px = round_tick(close_px + tgt_dist)
+        else:
+            stop_px = round_tick(close_px + stop_dist)
+            tgt_px = round_tick(close_px - tgt_dist)
+
+        spec_results[key] = {
+            "key": key,
+            "title": meta["title"],
+            "side": meta["side"],
+            "tier": meta["tier"],
+            "note": meta["note"],
+            "triggered": triggered,
+            "is_alert": is_alert,
+            "is_a_plus": is_a_plus,
+            "raw_score": round(raw_score, 4),
+            "pct_rank": round(pct_rank, 1),
+            "thr_alert": round(spec["thr_alert"], 4),
+            "thr_a_plus": round(spec["thr_a_plus"], 4),
+            "stop_atr": spec["stop_atr"],
+            "target_atr": spec["target_atr"],
+            "entry_px": round_tick(close_px),
+            "stop_px": stop_px,
+            "tgt_px": tgt_px,
+        }
+
+        if is_alert:
+            feat_snap = {
+                f: safe_float(row_df.iloc[0].get(f, np.nan), np.nan)
+                for f in bundle["required_features"]
+            }
+            feat_snap = {k: (v if np.isfinite(v) else None) for k, v in feat_snap.items()}
+            veto_match = state.feedback.find_veto_match(key, spec, X_spec)
+            
+            rec = state.tracker.register(
+                {
+                    "mode": mode,
+                    "spec_key": key,
+                    "time_et": time_hms,
+                    "trading_day": str(row.get("trading_day", "")),
+                    "specialist": meta["title"],
+                    "side": meta["side"],
+                    "tier": meta["tier"],
+                    "grade": "A+" if is_a_plus else "ALERT",
+                    "pct_rank": round(pct_rank, 1),
+                    "sizing": sizing_mode,
+                    "entry_px": round_tick(close_px),
+                    "stop_px": stop_px,
+                    "tgt_px": tgt_px,
+                    "stop_atr": spec["stop_atr"],
+                    "target_atr": spec["target_atr"],
+                    "horizon_bars": int(spec.get("horizon_bars", 15)),
+                    "atr_14": round(atr_14, 2),
+                    "regime": dominant_regime,
+                    "rationale": build_alert_rationale(key, spec, row, X_spec),
+                    "veto_match": veto_match,
+                },
+                feature_snapshot=feat_snap,
+            )
+            new_alerts.append(rec)
+
+    return {
+        "type": "bar_update",
+        "mode": mode,
+        "trading_day": str(row.get("trading_day", "")),
+        "time_et": ts_et.strftime("%Y-%m-%d %H:%M:%S ET"),
+        "hhmm": ts_et.strftime("%H:%M"),
+        "in_window": in_window,
+        "window_label": window_label,
+        "market": {
+            "close": round_tick(close_px),
+            "atr_14": round(atr_14, 2),
+            "sizing_mode": sizing_mode,
+            "vwap": round_tick(vwap),
+            "vwap_z": round(vwap_z, 2),
+            "ema9_5m": round_tick(safe_float(row.get("ema9_5m", close_px))),
+            "nq_dlt_15s": round(safe_float(row.get("nq_b_dlt_ratio_15s", 0.0)), 3),
+            "es_dlt_15m": round(safe_float(row.get("es_m_delta_ratio_15m", 0.0)), 3),
+            "idx_align_5m": int(safe_float(row.get("idx_align_5m", 0))),
+        },
+        "regime": {
+            "dominant": dominant_regime,
+            "p_chop": round(p_chop * 100, 1),
+            "p_trend_up": round(p_up * 100, 1),
+            "p_trend_down": round(p_down * 100, 1),
+        },
+        "specialists": spec_results,
+        "alerts": new_alerts,
+        "alert_updates": alert_updates,
+        "session_stats": state.tracker.get_session_stats(),
+    }
+
+
+def ensure_replay_data_loaded() -> list[str]:
+    r"""Load and cache the full feature-engineered Parquet dataset on first replay request."""
+    if state.replay_df is not None:
+        return state.replay_days
+
+    print("[Replay] Loading historical 1m + 1s Parquet features into memory...")
+    df = load_and_join_data()
+    df, _ = engineer_features(df)
+    df, _ = add_v3_features(df)
+    df = add_fresh_break_triggers(df)
+    df, _ = add_mr_features_and_triggers(df)
+
+    # Extend replay window to 11:50 ET so 11:30 alerts have the full 15m horizon to resolve
+    mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
+    df = df[(mod >= 5 * 60 + 55) & (mod <= 11 * 60 + 50)].reset_index(drop=True)
+
+    state.replay_df = df
+    days = sorted(df["trading_day"].unique())
+    state.replay_days = list(reversed(days[-66:]))
+    print(f"[Replay] Ready: {len(df):,} session bars across {len(days)} days.")
+    return state.replay_days
+
+
+async def run_replay_loop(trading_day: str, speed_bps: float) -> None:
+    r"""Stream a single historical trading day bar-by-bar to connected browser dashboards."""
+    state.replay_running = True
+    state.tracker.reset()
+    try:
+        day_df = state.replay_df[state.replay_df["trading_day"] == trading_day].reset_index(drop=True)
+        await state.broadcast({
+            "type": "status",
+            "message": f"Replaying {trading_day} ({len(day_df)} bars at {speed_bps} bars/sec)...",
+            "replay_running": True,
+        })
+
+        delay = max(0.02, 1.0 / max(speed_bps, 0.25))
+        for i in range(len(day_df)):
+            if not state.replay_running:
+                break
+            payload = score_row(day_df.iloc[[i]], mode="REPLAY")
+            await state.broadcast(payload)
+            await asyncio.sleep(delay)
+
+        # Mark-to-market any alerts still open at the end of the replay window
+        if len(day_df) > 0:
+            last_row = day_df.iloc[-1]
+            eod_closed = state.tracker.close_remaining_eod(
+                safe_float(last_row["close"]),
+                pd.Timestamp(last_row["bar_end_et"]).strftime("%H:%M:%S"),
+            )
+            if eod_closed:
+                await state.broadcast({
+                    "type": "alert_updates_only",
+                    "alert_updates": eod_closed,
+                    "session_stats": state.tracker.get_session_stats(),
+                })
+
+        await state.broadcast({
+            "type": "status",
+            "message": f"Replay finished for {trading_day}.",
+            "replay_running": False,
+        })
+    except asyncio.CancelledError:
+        pass
+    finally:
+        state.replay_running = False
+
+
+@app.get("/api/news")
+async def get_news_schedule():
+    r"""Return cached weekly USD ForexFactory events for the browser countdown."""
+    data = await asyncio.to_thread(state.news.get_schedule_payload)
+    return JSONResponse(data)
+    
+
+@app.get("/", response_class=HTMLResponse)
+async def serve_dashboard():
+    r"""Serve the single-file browser dashboard UI."""
+    return HTMLResponse(DASHBOARD_PATH.read_text(encoding="utf-8"))
+
+
+@app.get("/favicon.ico", include_in_schema=False)
+async def serve_favicon():
+    r"""Serve the tight-cropped favicon, falling back to the main PNG logo."""
+    ico = STATIC_DIR / "favicon.ico"
+    if ico.exists():
+        return FileResponse(ico, media_type="image/x-icon")
+    return FileResponse(STATIC_DIR / "feruza_logo.png", media_type="image/png")
+    
+
+@app.get("/api/replay/days")
+async def get_replay_days():
+    r"""Load replay cache (if needed) and return available Lockbox trading days."""
+    days = await asyncio.to_thread(ensure_replay_data_loaded)
+    return JSONResponse({"days": days})
+
+
+@app.post("/api/replay/start")
+async def start_replay(day: str, speed: float = 5.0):
+    r"""Start (or restart) historical bar-by-bar replay for the selected trading day."""
+    await asyncio.to_thread(ensure_replay_data_loaded)
+    if state.replay_task and not state.replay_task.done():
+        state.replay_running = False
+        state.replay_task.cancel()
+        await asyncio.sleep(0.05)
+
+    state.replay_task = asyncio.create_task(run_replay_loop(day, speed))
+    return JSONResponse({"status": "started", "day": day, "speed": speed})
+
+
+@app.post("/api/replay/stop")
+async def stop_replay():
+    r"""Stop any active historical replay."""
+    state.replay_running = False
+    if state.replay_task and not state.replay_task.done():
+        state.replay_task.cancel()
+    await state.broadcast({"type": "status", "message": "Replay stopped.", "replay_running": False})
+    return JSONResponse({"status": "stopped"})
+
+
+@app.post("/api/alert/{alert_id}/feedback")
+async def submit_alert_feedback(alert_id: int, req: FeedbackRequest):
+    r"""Save user VETO/APPROVE feedback and freeze the alert's 137-feature vector."""
+    target = next((a for a in state.tracker.alerts if a["id"] == alert_id), None)
+    if target is None:
+        return JSONResponse({"error": "Alert not found"}, status_code=404)
+
+    fb = {
+        "vote": req.vote.upper(),
+        "tag": req.tag.strip(),
+        "note": req.note.strip(),
+    }
+    target["feedback"] = fb
+
+    episode = {
+        "alert_id": alert_id,
+        "trading_day": target.get("trading_day", ""),
+        "time_et": target.get("time_et", ""),
+        "spec_key": target.get("spec_key", ""),
+        "specialist": target.get("specialist", ""),
+        "side": target.get("side", ""),
+        "pct_rank": target.get("pct_rank", 0.0),
+        "outcome": target.get("status", "OPEN"),
+        "net_r": target.get("net_r", 0.0),
+        **fb,
+        "features": state.tracker.snapshots.get(alert_id, {}),
+    }
+    state.feedback.save_episode(episode)
+    return JSONResponse({"status": "saved", "alert_id": alert_id, "feedback": fb})
+
+
+@app.websocket("/ws/ui")
+async def websocket_ui(ws: WebSocket):
+    r"""Browser dashboard WebSocket endpoint."""
+    await ws.accept()
+    state.ui_clients.add(ws)
+    await ws.send_json({
+        "type": "status",
+        "message": f"Connected to Copilot Sidecar ({state.bundle['version']}). Ready for Replay or Live NT8.",
+        "nt8_connected": state.nt8_connected,
+        "replay_running": state.replay_running,
+    })
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        state.ui_clients.discard(ws)
+
+
+@app.websocket("/ws/nt8")
+async def websocket_nt8(ws: WebSocket):
+    r"""NinjaTrader 8 C# Streamer ingestion endpoint (Phase 5C)."""
+    await ws.accept()
+    state.nt8_connected = True
+    state.tracker.reset()
+    await state.broadcast({
+        "type": "status",
+        "message": "NinjaTrader 8 connected. Waiting for warmup / live bars...",
+        "nt8_connected": True,
+    })
+    try:
+        while True:
+            raw = await ws.receive_text()
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+
+            if mtype == "warmup_batch":
+                counts = state.live_engine.ingest_warmup(msg.get("bars", []))
+                await state.broadcast({
+                    "type": "status",
+                    "message": f"NT8 warmed up: NQ={counts['NQ']}, ES={counts['ES']}, YM={counts['YM']} bars. Live scoring active.",
+                    "nt8_connected": True,
+                })
+
+            elif mtype == "live_bar":
+                row_df = state.live_engine.ingest_live_bar(msg["bar"])
+                if row_df is not None:
+                    payload = score_row(row_df, mode="LIVE_NT8")
+                    await state.broadcast(payload)
+
+    except WebSocketDisconnect:
+        state.nt8_connected = False
+        await state.broadcast({
+            "type": "status",
+            "message": "NinjaTrader 8 disconnected.",
+            "nt8_connected": False,
+        })
+    except Exception as exc:
+        state.nt8_connected = False
+        print(f"[NT8 ERROR] {exc!r}")
+        await state.broadcast({
+            "type": "status",
+            "message": f"NT8 handler error: {exc}",
+            "nt8_connected": False,
+        })
+        
+        
+"""
+@app.websocket("/ws/nt8")
+async def websocket_nt8(ws: WebSocket):
+    r " " "NinjaTrader 8 C# Streamer ingestion endpoint (Step 5C)." " "
+    await ws.accept()
+    state.nt8_connected = True
+    await state.broadcast({"type": "status", "message": "NinjaTrader 8 connected.", "nt8_connected": True})
+    try:
+        while True:
+            raw = await ws.receive_text()
+            msg = json.loads(raw)
+            if msg.get("type") == "feature_bar":
+                row_df = pd.DataFrame([msg["data"]])
+                payload = score_row(row_df, mode="LIVE_NT8")
+                await state.broadcast(payload)
+    except WebSocketDisconnect:
+        state.nt8_connected = False
+        await state.broadcast({"type": "status", "message": "NinjaTrader 8 disconnected.", "nt8_connected": False})
+"""
+
+if __name__ == "__main__":
+    print(f"Loaded {BUNDLE_PATH.name} ({state.bundle['version']})")
+    print("Open your browser to: http://127.0.0.1:8000")
+    uvicorn.run(
+        app,
+        host="127.0.0.1",
+        port=8000,
+        log_level="warning",
+        ws_max_size=16 * 1024 * 1024,
+        ws_ping_interval=20.0,
+        ws_ping_timeout=60.0,
+    )
+    
