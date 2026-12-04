@@ -39,6 +39,8 @@ from live_feature_engine import LiveFeatureEngine
 from news_calendar import NewsCalendarManager
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from collections import deque
+from voice_journal import VoiceJournalManager, SETUP_AND_TRADE_TAGS
 
 # Reuse verified Phase 3 & Phase 4 pipelines for zero-skew Historical Replay
 from train_regime_v2 import load_and_join_data, engineer_features
@@ -179,6 +181,10 @@ app = FastAPI(title="NQ Quant Copilot Sidecar")
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+JOURNAL_DIR = DATA_DIR / "journal"
+JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
+JOURNAL_HTML_PATH = BASE_DIR / "journal.html"
+app.mount("/journal_files", StaticFiles(directory=str(JOURNAL_DIR)), name="journal_files")
 
 
 def round_tick(price: float, tick: float = 0.25) -> float:
@@ -341,6 +347,13 @@ class CopilotState:
         self.live_engine = LiveFeatureEngine()
         self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
+        self.feature_history: deque[dict[str, Any]] = deque(maxlen=360)
+        self.voice = VoiceJournalManager(
+            journal_dir=JOURNAL_DIR,
+            get_nq_bars=lambda: list(self.live_engine.buffers["NQ"]),
+            get_feature_history=lambda: list(self.feature_history),
+            broadcast_cb=self.broadcast,
+        )
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
         r"""Push a JSON message to all connected browser dashboards."""
@@ -358,6 +371,10 @@ class CopilotState:
 
 
 state = CopilotState()
+
+@app.on_event("startup")
+async def on_startup():
+    state.voice.attach_event_loop(asyncio.get_running_loop())
 
 
 def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
@@ -521,6 +538,14 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     row_df["prob_chop"] = p_chop
     row_df["prob_trend_up"] = p_up
     row_df["prob_trend_down"] = p_down
+    
+    if mode == "LIVE_NT8":
+        snap = {
+            f: (safe_float(row_df.iloc[0].get(f, np.nan), np.nan))
+            for f in bundle["required_features"]
+        }
+        snap = {k: (v if np.isfinite(v) else None) for k, v in snap.items()}
+        state.feature_history.append({"bar_end_et": ts_et, "features": snap})
 
     reg_labels = ["CHOP", "TREND UP", "TREND DOWN"]
     dominant_regime = reg_labels[int(np.argmax(reg_probs))]
@@ -715,6 +740,55 @@ async def get_news_schedule():
     return JSONResponse(data)
     
 
+class EpisodePatch(BaseModel):
+    transcript: str | None = None
+    tags: list[str] | None = None
+    notes: str | None = None
+
+
+@app.get("/journal", response_class=HTMLResponse)
+async def serve_journal():
+    r"""Serve the separate EOD Voice & Trade Journal tab."""
+    return HTMLResponse(JOURNAL_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@app.post("/api/voice/toggle")
+async def toggle_voice_recording():
+    r"""Toggle voice note recording from the dashboard button."""
+    res = await asyncio.to_thread(state.voice.toggle_recording)
+    return JSONResponse(res)
+
+
+@app.get("/api/voice/status")
+async def get_voice_status():
+    return JSONResponse({
+        "recording": state.voice.recording,
+        "device": state.voice.model_device,
+        "message": state.voice.last_status_msg,
+    })
+
+
+@app.get("/api/journal/days")
+async def get_journal_days():
+    return JSONResponse({"days": state.voice.list_days(), "available_tags": SETUP_AND_TRADE_TAGS})
+
+
+@app.get("/api/journal/{day}")
+async def get_journal_day(day: str):
+    eps = state.voice.load_day_episodes(day)
+    # Strip heavy 137-feature dict from UI payload (remains saved in episodes.jsonl)
+    slim = [{k: v for k, v in e.items() if k != "features"} for e in reversed(eps)]
+    return JSONResponse({"day": day, "episodes": slim})
+
+
+@app.patch("/api/journal/{day}/{ep_id}")
+async def patch_journal_episode(day: str, ep_id: str, req: EpisodePatch):
+    updated = state.voice.update_episode(day, ep_id, req.transcript, req.tags, req.notes)
+    if updated is None:
+        return JSONResponse({"error": "Episode not found"}, status_code=404)
+    return JSONResponse({"status": "saved", "id": ep_id})
+
+
 @app.get("/", response_class=HTMLResponse)
 async def serve_dashboard():
     r"""Serve the single-file browser dashboard UI."""
@@ -839,6 +913,7 @@ async def websocket_nt8(ws: WebSocket):
                 if row_df is not None:
                     payload = score_row(row_df, mode="LIVE_NT8")
                     await state.broadcast(payload)
+                    asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
 
     except WebSocketDisconnect:
         state.nt8_connected = False

@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Feruza — Voice &amp; Trade Journal</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #0d1117; --card: #161b22; --border: #30363d;
+      --text: #e6edf3; --muted: #8b949e;
+      --green: #2ea043; --red: #f85149; --amber: #d29922; --blue: #58a6ff;
+      --gold: #e6c35c; --gold-dim: rgba(230, 195, 92, 0.35);
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, sans-serif; }
+    body { margin: 0; padding: 18px; background: var(--bg); color: var(--text); }
+    .topbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: linear-gradient(90deg, #0b2417 0%, var(--card) 38%);
+      border: 1px solid var(--border); border-top: 2px solid var(--gold-dim);
+      border-radius: 10px; padding: 12px 18px; margin-bottom: 16px;
+    }
+    .title { font-size: 19px; font-weight: 800; letter-spacing: 1.2px; color: var(--gold); }
+    .sub { font-size: 11px; color: #8fb89f; text-transform: uppercase; letter-spacing: 1.2px; }
+    select, button {
+      background: #21262d; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer;
+    }
+    button:hover { border-color: var(--gold); }
+    .ep-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 16px; margin-bottom: 16px;
+    }
+    .ep-head {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .badge {
+      padding: 3px 9px; border-radius: 5px; font-size: 11.5px; font-weight: 700;
+      border: 1px solid var(--border); background: #21262d; display: inline-block;
+    }
+    .badge.gold { border-color: var(--gold-dim); color: var(--gold); }
+    .badge.green { background: rgba(46,160,67,0.2); border-color: var(--green); color: #7ee787; }
+    .badge.red { background: rgba(248,81,73,0.2); border-color: var(--red); color: #ffa198; }
+    .badge.amber { background: rgba(210,153,34,0.2); border-color: var(--amber); color: #f2cc60; }
+    .ep-grid { display: grid; grid-template-columns: 1fr 1.55fr; gap: 16px; align-items: start; }
+    @media (max-width: 1100px) { .ep-grid { grid-template-columns: 1fr; } }
+    textarea {
+      width: 100%; min-height: 95px; background: #0d1117; color: var(--text);
+      border: 1px solid var(--border); border-radius: 6px; padding: 10px; font-size: 13.5px; line-height: 1.45;
+    }
+    .tag-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0; }
+    .tag-chip {
+      padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; cursor: pointer;
+      background: #0d1117; border: 1px solid var(--border); color: var(--muted); user-select: none;
+    }
+    .tag-chip.active { background: rgba(230,195,92,0.18); border-color: var(--gold); color: var(--gold); }
+    .chart-img {
+      width: 100%; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in;
+    }
+    audio { width: 100%; height: 34px; margin-top: 8px; }
+    .lightbox {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.88);
+      z-index: 999; align-items: center; justify-content: center; padding: 20px; cursor: zoom-out;
+    }
+    .lightbox img { max-width: 96vw; max-height: 94vh; border-radius: 8px; border: 1px solid var(--gold-dim); }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div>
+      <div class="title">FERUZA — VOICE &amp; TRADE JOURNAL</div>
+      <div class="sub">1m/2m/5m 50-Bar Snapshots + 137-Feature Fingerprints + 15m Outcomes</div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center;">
+      <select id="daySelect" onchange="loadDay()"></select>
+      <button onclick="loadDays()">Refresh</button>
+    </div>
+  </div>
+
+  <div id="epList"></div>
+
+  <div id="lightbox" class="lightbox" onclick="this.style.display='none'">
+    <img id="lbImg" src="" alt="Full 4-panel chart" />
+  </div>
+
+  <script>
+    let allTags = [];
+    let currentDay = "";
+
+    async function loadDays() {
+      const res = await fetch("/api/journal/days");
+      const data = await res.json();
+      allTags = data.available_tags || [];
+      const sel = document.getElementById("daySelect");
+      sel.innerHTML = "";
+      if (!data.days || data.days.length === 0) {
+        sel.innerHTML = `<option value="">No journal days yet</option>`;
+        document.getElementById("epList").innerHTML =
+          `<div class="ep-card" style="color:var(--muted);">Press <b>Ctrl + Shift + Space</b> (or click 🎙 Voice Note on the cockpit) to record your first episode.</div>`;
+        return;
+      }
+      data.days.forEach(d => {
+        const opt = document.createElement("option");
+        opt.value = d; opt.textContent = d;
+        sel.appendChild(opt);
+      });
+      currentDay = data.days[0];
+      loadDay();
+    }
+
+    function outcomeHtml(o) {
+      if (!o || o.status !== "RESOLVED") {
+        return `<span class="badge amber">+15m Pending</span>`;
+      }
+      const cls15 = o.ret_15m_atr >= 0 ? "green" : "red";
+      return `
+        <span class="badge green">Up MFE: +${o.max_up_atr} ATR</span>
+        <span class="badge red">Dn MAE: -${o.max_dn_atr} ATR</span>
+        <span class="badge ${cls15}">+15m: ${o.ret_15m_atr >= 0 ? '+' : ''}${o.ret_15m_atr} ATR</span>`;
+    }
+
+    async function loadDay() {
+      currentDay = document.getElementById("daySelect").value;
+      if (!currentDay) return;
+      const res = await fetch(`/api/journal/${encodeURIComponent(currentDay)}`);
+      const data = await res.json();
+      const wrap = document.getElementById("epList");
+      wrap.innerHTML = "";
+
+      (data.episodes || []).forEach(ep => {
+        const activeSet = new Set(ep.tags || []);
+        const tagChips = allTags.map(t =>
+          `<span class="tag-chip ${activeSet.has(t) ? 'active' : ''}" data-tag="${t}" onclick="this.classList.toggle('active')">${t}</span>`
+        ).join("");
+
+        const chartHtml = ep.chart_url
+          ? `<img class="chart-img" src="${ep.chart_url}" onclick="openLightbox('${ep.chart_url}')" />`
+          : `<div style="color:var(--muted); padding:20px; border:1px dashed var(--border); border-radius:8px;">Chart unavailable (waiting for NT8 bars)</div>`;
+
+        wrap.innerHTML += `
+          <div class="ep-card" id="ep-${ep.id}">
+            <div class="ep-head">
+              <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+                <span class="badge gold">Anchor: ${ep.target_bar_et} (${ep.target_tf})</span>
+                <span class="badge">Spoken: ${ep.spoken_at_et}</span>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">${outcomeHtml(ep.outcome)}</div>
+            </div>
+            <div class="ep-grid">
+              <div>
+                <textarea id="txt-${ep.id}">${ep.transcript || ""}</textarea>
+                <div class="tag-row" id="tags-${ep.id}">${tagChips}</div>
+                <div style="display:flex; gap:8px; align-items:center;">
+                  <button onclick="saveEpisode('${ep.id}')">Save Edits</button>
+                  <span id="sav-${ep.id}" style="font-size:12px; color:#7ee787;"></span>
+                </div>
+                <audio controls src="${ep.audio_url}"></audio>
+              </div>
+              <div>${chartHtml}</div>
+            </div>
+          </div>`;
+      });
+    }
+
+    async function saveEpisode(epId) {
+      const transcript = document.getElementById(`txt-${epId}`).value;
+      const tags = Array.from(document.querySelectorAll(`#tags-${epId} .tag-chip.active`)).map(el => el.dataset.tag);
+      const res = await fetch(`/api/journal/${encodeURIComponent(currentDay)}/${encodeURIComponent(epId)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript, tags }),
+      });
+      if (res.ok) {
+        const msg = document.getElementById(`sav-${epId}`);
+        msg.textContent = "Saved.";
+        setTimeout(() => (msg.textContent = ""), 2000);
+      }
+    }
+
+    function openLightbox(url) {
+      document.getElementById("lbImg").src = url;
+      document.getElementById("lightbox").style.display = "flex";
+    }
+
+    loadDays();
+  </script>
+</body>
+</html>

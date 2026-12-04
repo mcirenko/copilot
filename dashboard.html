@@ -183,6 +183,16 @@
       text-transform: uppercase;
       margin-top: 2px;
     }
+	button.rec-btn { border-color: var(--brand-gold-dim); font-weight: 600; }
+    button.rec-btn.recording {
+      background: #b91c1c; border-color: #fca5a5; color: #fff;
+      animation: newsPulse 1.1s infinite;
+    }
+    a.journal-link {
+      background: #21262d; color: var(--brand-gold); border: 1px solid var(--brand-gold-dim);
+      border-radius: 6px; padding: 6px 10px; font-size: 13px; font-weight: 600; text-decoration: none;
+    }
+    a.journal-link:hover { border-color: var(--brand-gold); }
   </style>
 </head>
 <body>
@@ -214,6 +224,8 @@
       <button class="primary" onclick="startReplay()">Replay</button>
       <button onclick="stopReplay()">Stop</button>
       <button id="muteBtn" onclick="toggleMute()">Sound: ON</button>
+	  <button id="recBtn" class="rec-btn" onclick="toggleVoiceRec()" title="Global hotkey: Ctrl+Shift+Space">🎙 Voice Note</button>
+      <a class="journal-link" href="/journal" target="_blank">Journal ↗</a>
     </div>
   </div>
 
@@ -520,6 +532,31 @@
       });
     }
 
+	let recTimerHandle = null;
+    let recStartMs = 0;
+
+    async function toggleVoiceRec() {
+      await fetch("/api/voice/toggle", { method: "POST" });
+    }
+
+    function updateVoiceUI(msg) {
+      const btn = document.getElementById("recBtn");
+      document.getElementById("statusLine").textContent = msg.message;
+      if (msg.recording) {
+        btn.classList.add("recording");
+        recStartMs = Date.now();
+        clearInterval(recTimerHandle);
+        recTimerHandle = setInterval(() => {
+          const s = Math.floor((Date.now() - recStartMs) / 1000);
+          btn.textContent = `⏹ REC ${fmtMMSS(s)}`;
+        }, 250);
+      } else {
+        clearInterval(recTimerHandle);
+        btn.classList.remove("recording");
+        btn.textContent = msg.state === "transcribing" ? "⏳ Transcribing..." : "🎙 Voice Note";
+      }
+    }
+
 	let newsEvents = [];
     let newsPreWarnSec = 180;
     let newsPostClearSec = 120;
@@ -695,6 +732,10 @@
           if (msg.alert_updates && msg.alert_updates.length > 0) applyAlertUpdates(msg.alert_updates);
           if (msg.alerts && msg.alerts.length > 0) appendAlerts(msg.alerts);
           if (msg.session_stats) updateSessionStats(msg.session_stats);
+        }
+		if (msg.type === "voice_status") {
+          updateVoiceUI(msg);
+          return;
         }
       };
       ws.onclose = () => {
