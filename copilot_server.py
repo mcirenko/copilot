@@ -38,6 +38,7 @@ import uvicorn
 from live_feature_engine import LiveFeatureEngine
 from live_1s_engine import Live1sSpecialistEngine
 from news_calendar import NewsCalendarManager
+from news_wire import BreakingNewsWire
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from collections import deque
@@ -350,6 +351,11 @@ class CopilotState:
         self.last_live_payload: dict[str, Any] | None = None
         self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
+        self.news_wire = BreakingNewsWire(
+            DATA_DIR / "breaking_news_log.jsonl",
+            broadcast_cb=self.broadcast,
+            pause_seconds=120,
+        )
         self.feature_history: deque[dict[str, Any]] = deque(maxlen=360)
         self.voice = VoiceJournalManager(
             journal_dir=JOURNAL_DIR,
@@ -378,6 +384,7 @@ state = CopilotState()
 @app.on_event("startup")
 async def on_startup():
     state.voice.attach_event_loop(asyncio.get_running_loop())
+    asyncio.create_task(state.news_wire.run_loop())
 
 
 def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
@@ -560,7 +567,12 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     in_news_blackout, active_news = (
         state.news.is_in_blackout(ts_et) if mode == "LIVE_NT8" else (False, None)
     )
-    
+
+    in_wire_pause, wire_pause_info = (
+        state.news_wire.is_paused() if mode == "LIVE_NT8" else (False, None)
+    )
+    in_news_blackout = in_news_blackout or in_wire_pause
+        
     for key, spec in bundle["specialists"].items():
         meta = SPECIALIST_META[key]
         triggered = bool(row.get(meta["trigger_col"], False))
@@ -757,6 +769,30 @@ async def get_news_schedule():
     return JSONResponse(data)
     
 
+class PauseToggleRequest(BaseModel):
+    enabled: bool | None = None
+    clear_now: bool = False
+
+
+@app.get("/api/news_wire")
+async def get_news_wire():
+    r"""Return recent breaking headlines and CRITICAL auto-pause state."""
+    return JSONResponse(state.news_wire.get_payload())
+
+
+@app.post("/api/news_wire/pause")
+async def update_news_wire_pause(req: PauseToggleRequest):
+    r"""Toggle 2-min CRITICAL auto-pause on/off or immediately resume from an active pause."""
+    if req.clear_now:
+        pause_st = state.news_wire.clear_active_pause()
+    elif req.enabled is not None:
+        pause_st = state.news_wire.set_auto_pause(req.enabled)
+    else:
+        pause_st = state.news_wire.set_auto_pause(not state.news_wire.auto_pause_enabled)
+    await state.broadcast({"type": "news_wire_pause", "pause": pause_st})
+    return JSONResponse({"pause": pause_st})
+    
+
 class EpisodePatch(BaseModel):
     transcript: str | None = None
     tags: list[str] | None = None
@@ -936,9 +972,14 @@ async def websocket_nt8(ws: WebSocket):
 
             elif mtype == "live_1s_bar":
                 dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
-                rec, spec_st = state.engine_1s.on_1s_bar(
-                    msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
-                )
+                
+                in_wire_pause, _ = state.news_wire.is_paused()
+                if not in_wire_pause:
+                    dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
+                    rec, spec_st = state.engine_1s.on_1s_bar(
+                        msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
+                    )
+    
                 if rec is not None and state.last_live_payload is not None:
                     p1s = dict(state.last_live_payload)
                     p1s["market"] = {**p1s["market"], "close": rec["entry_px"]}
