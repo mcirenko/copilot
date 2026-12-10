@@ -34,18 +34,23 @@ namespace NinjaTrader.NinjaScript.Indicators
 {
     public class CopilotStreamer : Indicator
     {
-        private class SecBucket
-        {
-            public long Vol;
-            public long BuyVol;
-            public long SellVol;
-            public int Ntr;
-            public int LargeNtr;
-            public double SpreadSum;
-            public int SpreadCnt;
-            public double SpreadMax;
-        }
-
+		private class SecBucket
+		{
+			public bool HasPrice;
+			public double Open;
+			public double High;
+			public double Low;
+			public double Close;
+			public long Vol;
+			public long BuyVol;
+			public long SellVol;
+			public int Ntr;
+			public int LargeNtr;
+			public double SpreadSum;
+			public int SpreadCnt;
+			public double SpreadMax;
+		}
+		
         private readonly string[] _symNames = { "NQ", "ES", "YM" };
         private readonly int[] _largeThresh = { 5, 25, 10 };
 
@@ -53,6 +58,7 @@ namespace NinjaTrader.NinjaScript.Indicators
         private double[] _lastAsk;
         private Dictionary<long, SecBucket>[] _secBuckets;
         private readonly object _bucketLock = new object();
+		private long _lastNqSecEpoch;
 
         // Warmup state: chunked into 250-bar payloads and cached for reconnects
         private List<string> _warmupJsonBars;
@@ -173,30 +179,61 @@ namespace NinjaTrader.NinjaScript.Indicators
             long secEndEpoch = new DateTimeOffset(utc.Year, utc.Month, utc.Day, utc.Hour, utc.Minute, utc.Second, TimeSpan.Zero)
                                 .ToUnixTimeSeconds() + 1;
 
-            lock (_bucketLock)
-            {
-                if (!_secBuckets[bip].TryGetValue(secEndEpoch, out SecBucket b))
-                {
-                    b = new SecBucket();
-                    _secBuckets[bip][secEndEpoch] = b;
-                }
+            string completed1sJson = null;
 
-                b.Vol += vol;
-                b.Ntr += 1;
-                if (vol >= _largeThresh[bip])
-                    b.LargeNtr += 1;
-
-                if (ask > bid && bid > 0)
-                {
-                    if (last >= ask) b.BuyVol += vol;
-                    else if (last <= bid) b.SellVol += vol;
-
-                    double spr = ask - bid;
-                    b.SpreadSum += spr;
-                    b.SpreadCnt += 1;
-                    if (spr > b.SpreadMax) b.SpreadMax = spr;
-                }
-            }
+			lock (_bucketLock)
+			{
+				if (bip == 0 && _lastNqSecEpoch > 0 && secEndEpoch > _lastNqSecEpoch)
+				{
+					if (_secBuckets[0].TryGetValue(_lastNqSecEpoch, out SecBucket done) && done.HasPrice)
+					{
+						string secIso = DateTimeOffset.FromUnixTimeSeconds(_lastNqSecEpoch)
+							.ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture);
+						completed1sJson = string.Format(CultureInfo.InvariantCulture,
+							"{{\"type\":\"live_1s_bar\",\"bar\":{{\"sec_end_utc\":\"{0}\",\"o\":{1},\"h\":{2},\"l\":{3},\"c\":{4},\"v\":{5},\"buy_v\":{6},\"sell_v\":{7},\"large_ntr\":{8}}}}}",
+							secIso, done.Open, done.High, done.Low, done.Close, done.Vol, done.BuyVol, done.SellVol, done.LargeNtr);
+					}
+				}
+				if (bip == 0 && secEndEpoch > _lastNqSecEpoch)
+					_lastNqSecEpoch = secEndEpoch;
+	
+				if (!_secBuckets[bip].TryGetValue(secEndEpoch, out SecBucket b))
+				{
+					b = new SecBucket();
+					_secBuckets[bip][secEndEpoch] = b;
+				}
+	
+				if (!b.HasPrice)
+				{
+					b.HasPrice = true;
+					b.Open = b.High = b.Low = b.Close = last;
+				}
+				else
+				{
+					if (last > b.High) b.High = last;
+					if (last < b.Low) b.Low = last;
+					b.Close = last;
+				}
+	
+				b.Vol += vol;
+				b.Ntr += 1;
+				if (vol >= _largeThresh[bip])
+					b.LargeNtr += 1;
+	
+				if (ask > bid && bid > 0)
+				{
+					if (last >= ask) b.BuyVol += vol;
+					else if (last <= bid) b.SellVol += vol;
+	
+					double spr = ask - bid;
+					b.SpreadSum += spr;
+					b.SpreadCnt += 1;
+					if (spr > b.SpreadMax) b.SpreadMax = spr;
+				}
+			}
+	
+			if (completed1sJson != null)
+				EnqueueMessage(completed1sJson);
         }
 
         protected override void OnBarUpdate()

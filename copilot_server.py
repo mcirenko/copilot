@@ -36,6 +36,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
 from live_feature_engine import LiveFeatureEngine
+from live_1s_engine import Live1sSpecialistEngine
 from news_calendar import NewsCalendarManager
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -67,7 +68,7 @@ SPECIALIST_META = {
         "title": "Long VWAP Mean-Rev",
         "side": "LONG",
         "tier": "CONDITIONAL",
-        "note": "Favor ATR < 30 / Chop or A+ (>=p85)",
+        "note": "Hard veto: bear 1m/2m stack | Best in RTH (09:30-16:00) A+ (>=p85)",
         "trigger_col": "long_mr",
     },
     "short_mr_stop1.5": {
@@ -345,6 +346,8 @@ class CopilotState:
         self.replay_running: bool = False
         self.nt8_connected: bool = False
         self.live_engine = LiveFeatureEngine()
+        self.engine_1s = Live1sSpecialistEngine(self.bundle, DATA_DIR / "NQ_1min_features.parquet")
+        self.last_live_payload: dict[str, Any] | None = None
         self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
         self.feature_history: deque[dict[str, Any]] = deque(maxlen=360)
@@ -378,14 +381,14 @@ async def on_startup():
 
 
 def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
-    r"""Check whether timestamp is inside 06:00-09:00 ET or 09:45-11:30 ET."""
+    r"""Active trading window: continuous 06:00-16:00 ET (Pre-Market + full RTH)."""
     mod = ts_et.hour * 60 + ts_et.minute
-    if 6 * 60 <= mod <= 9 * 60:
-        return True, "06:00-09:00 PRE-MARKET"
-    if 9 * 60 + 45 <= mod <= 11 * 60 + 30:
-        return True, "09:45-11:30 RTH MORNING"
+    if 6 * 60 <= mod < 9 * 60 + 30:
+        return True, "06:00-09:29 PRE-MARKET"
+    if 9 * 60 + 30 <= mod <= 16 * 60:
+        return True, "09:30-16:00 RTH"
     return False, "OFF-WINDOW"
-
+    
 
 FEATURE_LABELS = {
     "vwap_z": "VWAP Z",
@@ -566,8 +569,18 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         raw_score = float(score_model(spec["model"], X_spec, spec["task"])[0])
         pct_rank = float(np.interp(raw_score, spec["oof_quantiles"], spec["pct_grid"]))
 
-        is_alert = triggered and in_window and (not in_news_blackout) and (raw_score >= spec["thr_alert"])
-        is_a_plus = triggered and in_window and (not in_news_blackout) and (raw_score >= spec["thr_a_plus"])
+        is_bear_1m2m = (
+            bool(safe_float(row.get("bear_stack", 0.0)))
+            or (
+                safe_float(row.get("ema_spread_1m", 0.0)) < 0.0
+                and safe_float(row.get("ema_spread_2m", 0.0)) < 0.0
+                and safe_float(row.get("dist_ema9_5m", 0.0)) < 0.0
+            )
+        )
+        hard_veto = (key == "long_mr_stop1.5") and is_bear_1m2m
+
+        is_alert = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_alert"])
+        is_a_plus = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_a_plus"])
         
         stop_dist = spec["stop_atr"] * atr_14
         tgt_dist = spec["target_atr"] * atr_14
@@ -633,6 +646,10 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             )
             new_alerts.append(rec)
 
+    s1_status = state.engine_1s.get_status_dict(close_px, atr_fallback=atr_14)
+    if s1_status is not None:
+        spec_results[s1_status["key"]] = s1_status
+        
     return {
         "type": "bar_update",
         "mode": mode,
@@ -679,8 +696,8 @@ def ensure_replay_data_loaded() -> list[str]:
 
     # Extend replay window to 11:50 ET so 11:30 alerts have the full 15m horizon to resolve
     mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
-    df = df[(mod >= 5 * 60 + 55) & (mod <= 11 * 60 + 50)].reset_index(drop=True)
-
+    df = df[(mod >= 5 * 60 + 55) & (mod <= 16 * 60 + 20)].reset_index(drop=True)
+    
     state.replay_df = df
     days = sorted(df["trading_day"].unique())
     state.replay_days = list(reversed(days[-66:]))
@@ -911,10 +928,26 @@ async def websocket_nt8(ws: WebSocket):
             elif mtype == "live_bar":
                 row_df = state.live_engine.ingest_live_bar(msg["bar"])
                 if row_df is not None:
+                    state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
                     payload = score_row(row_df, mode="LIVE_NT8")
+                    state.last_live_payload = payload
                     await state.broadcast(payload)
                     asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
 
+            elif mtype == "live_1s_bar":
+                dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
+                rec, spec_st = state.engine_1s.on_1s_bar(
+                    msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
+                )
+                if rec is not None and state.last_live_payload is not None:
+                    p1s = dict(state.last_live_payload)
+                    p1s["market"] = {**p1s["market"], "close": rec["entry_px"]}
+                    p1s["specialists"] = {**p1s["specialists"], spec_st["key"]: spec_st}
+                    p1s["alerts"] = [rec]
+                    p1s["alert_updates"] = []
+                    p1s["session_stats"] = state.tracker.get_session_stats()
+                    await state.broadcast(p1s)
+                 
     except WebSocketDisconnect:
         state.nt8_connected = False
         await state.broadcast({
