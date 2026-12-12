@@ -1,0 +1,475 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Feruza — Live Calibration &amp; Feedback Analytics</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --bg: #0d1117; --card: #161b22; --border: #30363d;
+      --text: #e6edf3; --muted: #8b949e;
+      --green: #2ea043; --red: #f85149; --amber: #d29922; --blue: #58a6ff;
+      --gold: #e6c35c; --gold-dim: rgba(230, 195, 92, 0.35);
+      --slate: #94a3b8;
+    }
+    * { box-sizing: border-box; font-family: "Segoe UI", system-ui, -apple-system, sans-serif; }
+    body { margin: 0; padding: 18px; background: var(--bg); color: var(--text); }
+
+    .topbar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: linear-gradient(90deg, #0b2417 0%, var(--card) 38%);
+      border: 1px solid var(--border); border-top: 2px solid var(--gold-dim);
+      border-radius: 10px; padding: 12px 18px; margin-bottom: 16px;
+    }
+    .brand-lockup { display: flex; align-items: center; gap: 12px; }
+    .brand-logo { height: 40px; width: auto; border-radius: 6px; border: 1px solid var(--gold-dim); }
+    .title { font-size: 19px; font-weight: 800; letter-spacing: 1.2px; color: var(--gold); }
+    .sub { font-size: 11px; color: #8fb89f; text-transform: uppercase; letter-spacing: 1.1px; margin-top: 2px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    select, button, a.nav-link {
+      background: #21262d; color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 12px; font-size: 12.5px; cursor: pointer;
+      text-decoration: none; font-weight: 600;
+    }
+    button:hover, select:hover, a.nav-link:hover { border-color: var(--gold); color: var(--gold); }
+
+    .kpi-strip {
+      display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px;
+    }
+    @media (max-width: 1150px) { .kpi-strip { grid-template-columns: repeat(3, 1fr); } }
+    @media (max-width: 640px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+    .kpi-card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .kpi-lbl { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.6px; }
+    .kpi-val {
+      font-size: 22px; font-weight: 800; margin-top: 4px;
+      font-variant-numeric: tabular-nums;
+    }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 3px; font-variant-numeric: tabular-nums; }
+
+    .card {
+      background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px 16px; margin-bottom: 16px;
+    }
+    .card-head {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between;
+      margin-bottom: 12px;
+    }
+    .card h2 {
+      margin: 0; font-size: 13px; letter-spacing: 0.7px; text-transform: uppercase; color: var(--muted);
+    }
+
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 5px; font-size: 11px;
+      font-weight: 700; border: 1px solid var(--border); background: #21262d; color: var(--text);
+      white-space: nowrap;
+    }
+    .badge.green { background: rgba(46,160,67,0.2); border-color: var(--green); color: #7ee787; }
+    .badge.red { background: rgba(248,81,73,0.2); border-color: var(--red); color: #ffa198; }
+    .badge.amber { background: rgba(210,153,34,0.2); border-color: var(--amber); color: #f2cc60; }
+    .badge.blue { background: rgba(88,166,255,0.18); border-color: var(--blue); color: #a5d6ff; }
+    .badge.muted { background: #21262d; border-color: var(--border); color: var(--muted); }
+
+    .pos { color: #7ee787; font-weight: 700; }
+    .neg { color: #ffa198; font-weight: 700; }
+    .muted { color: var(--muted); }
+
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; font-variant-numeric: tabular-nums; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #21262d; white-space: nowrap; }
+    th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
+    tr.rollup-row td { background: #0d1117; font-weight: 700; border-top: 1px solid #30363d; }
+
+    .grid-2 { display: grid; grid-template-columns: 1.35fr 1fr; gap: 16px; }
+    @media (max-width: 1100px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    .eq-wrap {
+      width: 100%; background: #0d1117; border: 1px solid #21262d; border-radius: 8px; padding: 10px;
+    }
+    .eq-legend { display: flex; gap: 14px; align-items: center; font-size: 11.5px; color: var(--muted); }
+    .leg-dot { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 5px; }
+    .leg-dot.dash { border-top: 2px dashed var(--slate); height: 0; }
+    .fb-summary { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+    .empty-msg { color: var(--muted); font-size: 12.5px; padding: 18px 8px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="brand-lockup">
+      <img src="/static/feruza_logo.png" alt="Feruza Logo" class="brand-logo" />
+      <div>
+        <div class="title">FERUZA — LIVE CALIBRATION &amp; FEEDBACK ANALYTICS</div>
+        <div class="sub" id="metaLine">Read-Only Scorecard · Loading live logs...</div>
+      </div>
+    </div>
+    <div class="controls">
+      <label for="lookbackSelect" style="font-size:12px; color:var(--muted); font-weight:600;">Lookback:</label>
+      <select id="lookbackSelect" onchange="loadAnalytics()">
+        <option value="" selected>All History</option>
+        <option value="7">Last 7d</option>
+        <option value="30">Last 30d</option>
+      </select>
+      <button onclick="loadAnalytics()">Refresh</button>
+      <a class="nav-link" href="/">← Dashboard</a>
+    </div>
+  </div>
+
+  <div class="kpi-strip" id="kpiStrip">
+    <div class="kpi-card"><div class="kpi-lbl">Actionable Trades</div><div class="kpi-val" id="kpiActN">--</div><div class="kpi-sub" id="kpiActSub">LIVE + CONDITIONAL</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Actionable Net R</div><div class="kpi-val" id="kpiActNetR">--</div><div class="kpi-sub" id="kpiActEv">EV: --</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Actionable Win %</div><div class="kpi-val" id="kpiActWr">--</div><div class="kpi-sub" id="kpiActWl">TP / SL / TO</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Profit Factor</div><div class="kpi-val" id="kpiActPf">--</div><div class="kpi-sub" id="kpiActPnl">Est PnL: --</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Veto Saved R</div><div class="kpi-val" id="kpiSavedR">--</div><div class="kpi-sub" id="kpiVetoSub">Resolved vetoes</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Shadow Trades</div><div class="kpi-val" id="kpiShdN">--</div><div class="kpi-sub" id="kpiShdSub">Paper-observe Net R</div></div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2>Cumulative Net R Equity Curve</h2>
+      <div class="eq-legend">
+        <span><span class="leg-dot" style="background:var(--green);"></span>Actionable (LIVE + CONDITIONAL)</span>
+        <span><span class="leg-dot dash"></span>Shadow (Paper-Observe)</span>
+      </div>
+    </div>
+    <div class="eq-wrap" id="equityChartWrap">
+      <div class="empty-msg">Loading equity curve...</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="card-head">
+      <h2>Specialist Live Calibration Scorecard (vs. OOF / Lockbox Baselines)</h2>
+      <span class="badge muted" id="bundleBadge">Bundle: --</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Specialist</th><th>Tier</th><th>Status</th><th>N</th>
+            <th>TP / SL / TO</th><th>Win %</th><th>EV (R)</th><th>Baseline EV</th>
+            <th>Roll-20 EV</th><th>Net R</th><th>PF</th><th>Max Loss Strk</th><th>Est PnL ($)</th>
+          </tr>
+        </thead>
+        <tbody id="specBody"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="grid-2">
+    <div class="card">
+      <div class="card-head">
+        <h2>Human-in-the-Loop Feedback &amp; Reason Tag Value-Add</h2>
+      </div>
+      <div class="fb-summary" id="fbSummary"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Reason Tag</th><th>Vote</th><th>N</th><th>Win %</th>
+              <th>EV (R)</th><th>Net R</th><th>Saved R</th>
+            </tr>
+          </thead>
+          <tbody id="tagBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <h2>Session / Time-of-Day Breakdown (ET)</h2>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Window (ET)</th><th>N</th><th>Win %</th><th>EV (R)</th><th>Net R</th>
+            </tr>
+          </thead>
+          <tbody id="todBody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function fmtR(val, digits = 2) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+      const num = Number(val);
+      const sign = num > 0 ? "+" : "";
+      return `${sign}${num.toFixed(digits)}R`;
+    }
+
+    function fmtPct(val) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+      return `${Number(val).toFixed(1)}%`;
+    }
+
+    function fmtPf(val) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+      const num = Number(val);
+      return num >= 99.9 ? "∞" : num.toFixed(2);
+    }
+
+    function fmtUsd(val) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+      const num = Number(val);
+      const sign = num > 0 ? "+" : (num < 0 ? "-" : "");
+      return `${sign}$${Math.abs(num).toFixed(0)}`;
+    }
+
+    function clsSign(val) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "muted";
+      const num = Number(val);
+      if (num > 0) return "pos";
+      if (num < 0) return "neg";
+      return "";
+    }
+
+    function tierClass(tier) {
+      const t = String(tier || "").toUpperCase();
+      if (t === "LIVE") return "green";
+      if (t === "CONDITIONAL") return "amber";
+      return "muted";
+    }
+
+    function renderEquityCurve(eq) {
+      const wrap = document.getElementById("equityChartWrap");
+      const act = (eq && Array.isArray(eq.actionable)) ? eq.actionable : [];
+      const shd = (eq && Array.isArray(eq.shadow)) ? eq.shadow : [];
+      if (act.length === 0 && shd.length === 0) {
+        wrap.innerHTML = `<div class="empty-msg">No resolved LIVE_NT8 trades yet in the selected lookback window.</div>`;
+        return;
+      }
+
+      const W = 960;
+      const H = 220;
+      const padL = 52;
+      const padR = 24;
+      const padT = 18;
+      const padB = 28;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      const maxN = Math.max(act.length, shd.length, 1);
+      const allY = [0, ...act.map(p => Number(p.cum_r)), ...shd.map(p => Number(p.cum_r))];
+      let yMin = Math.min(...allY);
+      let yMax = Math.max(...allY);
+      if (Math.abs(yMax - yMin) < 0.5) {
+        yMin -= 0.5;
+        yMax += 0.5;
+      } else {
+        const margin = (yMax - yMin) * 0.12;
+        yMin -= margin;
+        yMax += margin;
+      }
+
+      const xPos = idx => padL + (idx / maxN) * plotW;
+      const yPos = v => padT + (1 - (v - yMin) / (yMax - yMin)) * plotH;
+
+      const buildPoints = arr => {
+        const pts = [[xPos(0), yPos(0)]];
+        arr.forEach((p, i) => pts.push([xPos(i + 1), yPos(Number(p.cum_r))]));
+        return pts.map(p => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+      };
+
+      const actEnd = act.length ? Number(act[act.length - 1].cum_r) : 0;
+      const actColor = actEnd >= 0 ? "#2ea043" : "#f85149";
+
+      // Horizontal gridlines (5 ticks)
+      let gridSvg = "";
+      for (let i = 0; i <= 4; i++) {
+        const v = yMin + (i / 4) * (yMax - yMin);
+        const y = yPos(v);
+        gridSvg += `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="#21262d" stroke-width="1" />`;
+        gridSvg += `<text x="${padL - 8}" y="${(y + 4).toFixed(1)}" fill="#8b949e" font-size="10.5" text-anchor="end">${v >= 0 ? "+" : ""}${v.toFixed(1)}R</text>`;
+      }
+
+      const yZero = yPos(0);
+      const zeroLine = `<line x1="${padL}" y1="${yZero.toFixed(1)}" x2="${W - padR}" y2="${yZero.toFixed(1)}" stroke="#484f58" stroke-width="1.2" stroke-dasharray="4,3" />`;
+
+      const shdLine = shd.length
+        ? `<polyline fill="none" stroke="#94a3b8" stroke-width="2" stroke-dasharray="6,4" points="${buildPoints(shd)}" />`
+        : "";
+      const actLine = act.length
+        ? `<polyline fill="none" stroke="${actColor}" stroke-width="2.5" points="${buildPoints(act)}" />`
+        : "";
+
+      const actDots = act.map((p, i) => {
+        const cx = xPos(i + 1).toFixed(1);
+        const cy = yPos(Number(p.cum_r)).toFixed(1);
+        const tip = `#${p.idx} ${p.ts} ${p.spec_key} (${p.status}) ${fmtR(p.net_r, 3)} → Cum ${fmtR(p.cum_r, 2)}`;
+        return `<circle cx="${cx}" cy="${cy}" r="3.2" fill="${actColor}"><title>${escapeHtml(tip)}</title></circle>`;
+      }).join("");
+
+      const xLabels = `
+        <text x="${padL}" y="${H - 6}" fill="#8b949e" font-size="10.5">Trade 0</text>
+        <text x="${W - padR}" y="${H - 6}" fill="#8b949e" font-size="10.5" text-anchor="end">Trade ${maxN}</text>`;
+
+      wrap.innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" width="100%" height="220" preserveAspectRatio="none" style="display:block;">
+          ${gridSvg}
+          ${zeroLine}
+          ${shdLine}
+          ${actLine}
+          ${actDots}
+          ${xLabels}
+        </svg>`;
+    }
+
+    function renderAnalytics(data) {
+      const meta = data.meta || {};
+      const daysLbl = data.filters && data.filters.days ? `Last ${data.filters.days}d (from ${data.filters.cutoff_day || "--"})` : "All History";
+      const rangeLbl = meta.first_day ? `${meta.first_day} → ${meta.last_day} (${meta.trading_days}d)` : "No live trades logged";
+      document.getElementById("metaLine").textContent = `Read-Only Scorecard · ${daysLbl} · ${rangeLbl} · ${meta.total_resolved_trades || 0} resolved trades`;
+      document.getElementById("bundleBadge").textContent = `Bundle: ${meta.bundle_version || "--"}`;
+
+      const act = (data.rollups && data.rollups.actionable) || {};
+      const shd = (data.rollups && data.rollups.shadow) || {};
+      const fb = data.feedback_audit || {};
+      const veto = fb.veto || {};
+      const appr = fb.approve || {};
+
+      // KPI Strip
+      document.getElementById("kpiActN").textContent = act.n ?? 0;
+      document.getElementById("kpiActSub").textContent = `LIVE + CONDITIONAL (Roll-20: ${fmtR(act.rolling_20_ev_r, 3)})`;
+
+      const kNetR = document.getElementById("kpiActNetR");
+      kNetR.textContent = fmtR(act.net_r ?? 0, 2);
+      kNetR.className = `kpi-val ${clsSign(act.net_r)}`;
+      document.getElementById("kpiActEv").textContent = `EV: ${fmtR(act.ev_r, 3)}`;
+
+      document.getElementById("kpiActWr").textContent = fmtPct(act.win_pct);
+      document.getElementById("kpiActWl").textContent = `TP ${act.tp ?? 0} / SL ${act.sl ?? 0} / TO ${act.to_eod ?? 0}`;
+
+      document.getElementById("kpiActPf").textContent = fmtPf(act.profit_factor);
+      document.getElementById("kpiActPnl").textContent = `Est PnL: ${fmtUsd(act.est_pnl_usd)}`;
+
+      const kSaved = document.getElementById("kpiSavedR");
+      kSaved.textContent = fmtR(veto.saved_r ?? 0, 2);
+      kSaved.className = `kpi-val ${clsSign(veto.saved_r)}`;
+      document.getElementById("kpiVetoSub").textContent = `${veto.n ?? 0} resolved vetoes (${fb.open_episodes ?? 0} open)`;
+
+      document.getElementById("kpiShdN").textContent = shd.n ?? 0;
+      document.getElementById("kpiShdSub").textContent = `Net R: ${fmtR(shd.net_r ?? 0, 2)} · EV: ${fmtR(shd.ev_r, 3)}`;
+
+      renderEquityCurve(data.equity_curve);
+
+      // Specialist Scorecard Table
+      const specBody = document.getElementById("specBody");
+      const rowsHtml = (data.specialists || []).map(s => {
+        const bmTxt = s.baseline_ev_r !== null && s.baseline_ev_r !== undefined
+          ? `${fmtR(s.baseline_ev_r, 3)} <span class="muted">(${fmtPct(s.baseline_win_pct)})</span>`
+          : "--";
+        return `
+          <tr>
+            <td><b>${escapeHtml(s.title)}</b> <span class="muted" style="font-size:11px;">(${escapeHtml(s.side)})</span></td>
+            <td><span class="badge ${tierClass(s.tier)}">${escapeHtml(s.tier)}</span></td>
+            <td><span class="badge ${escapeHtml(s.status_tone || 'muted')}">${escapeHtml(s.status)}</span></td>
+            <td>${s.n}</td>
+            <td>${s.tp} / ${s.sl} / ${s.to_eod}</td>
+            <td>${fmtPct(s.win_pct)}</td>
+            <td class="${clsSign(s.ev_r)}">${fmtR(s.ev_r, 3)}</td>
+            <td title="${escapeHtml(s.baseline_source || '')}">${bmTxt}</td>
+            <td class="${clsSign(s.rolling_20_ev_r)}">${fmtR(s.rolling_20_ev_r, 3)}</td>
+            <td class="${clsSign(s.net_r)}">${fmtR(s.net_r, 2)}</td>
+            <td>${fmtPf(s.profit_factor)}</td>
+            <td>${s.max_consec_losses}</td>
+            <td class="${clsSign(s.est_pnl_usd)}">${fmtUsd(s.est_pnl_usd)}</td>
+          </tr>`;
+      }).join("");
+
+      const rollupRows = `
+        <tr class="rollup-row">
+          <td>ACTIONABLE ROLLUP</td>
+          <td><span class="badge green">LIVE+COND</span></td>
+          <td class="muted">Portfolio</td>
+          <td>${act.n ?? 0}</td>
+          <td>${act.tp ?? 0} / ${act.sl ?? 0} / ${act.to_eod ?? 0}</td>
+          <td>${fmtPct(act.win_pct)}</td>
+          <td class="${clsSign(act.ev_r)}">${fmtR(act.ev_r, 3)}</td>
+          <td class="muted">--</td>
+          <td class="${clsSign(act.rolling_20_ev_r)}">${fmtR(act.rolling_20_ev_r, 3)}</td>
+          <td class="${clsSign(act.net_r)}">${fmtR(act.net_r, 2)}</td>
+          <td>${fmtPf(act.profit_factor)}</td>
+          <td>${act.max_consec_losses ?? 0}</td>
+          <td class="${clsSign(act.est_pnl_usd)}">${fmtUsd(act.est_pnl_usd)}</td>
+        </tr>
+        <tr class="rollup-row">
+          <td>SHADOW ROLLUP</td>
+          <td><span class="badge muted">SHADOW</span></td>
+          <td class="muted">Paper</td>
+          <td>${shd.n ?? 0}</td>
+          <td>${shd.tp ?? 0} / ${shd.sl ?? 0} / ${shd.to_eod ?? 0}</td>
+          <td>${fmtPct(shd.win_pct)}</td>
+          <td class="${clsSign(shd.ev_r)}">${fmtR(shd.ev_r, 3)}</td>
+          <td class="muted">--</td>
+          <td class="${clsSign(shd.rolling_20_ev_r)}">${fmtR(shd.rolling_20_ev_r, 3)}</td>
+          <td class="${clsSign(shd.net_r)}">${fmtR(shd.net_r, 2)}</td>
+          <td>${fmtPf(shd.profit_factor)}</td>
+          <td>${shd.max_consec_losses ?? 0}</td>
+          <td class="${clsSign(shd.est_pnl_usd)}">${fmtUsd(shd.est_pnl_usd)}</td>
+        </tr>`;
+      specBody.innerHTML = rowsHtml + rollupRows;
+
+      // Feedback Summary & By-Tag Table
+      document.getElementById("fbSummary").innerHTML = `
+        <span class="badge red">VETO: ${veto.n ?? 0} · Win ${fmtPct(veto.win_pct)} · EV ${fmtR(veto.ev_r, 3)} · Saved ${fmtR(veto.saved_r, 2)}</span>
+        <span class="badge green">APPROVE: ${appr.n ?? 0} · Win ${fmtPct(appr.win_pct)} · EV ${fmtR(appr.ev_r, 3)} · Net ${fmtR(appr.net_r, 2)}</span>
+        <span class="badge muted">Resolved ${fb.resolved_episodes ?? 0} / ${fb.total_episodes ?? 0}</span>`;
+
+      const tagBody = document.getElementById("tagBody");
+      const byTag = fb.by_tag || [];
+      if (byTag.length === 0) {
+        tagBody.innerHTML = `<tr><td colspan="7" class="empty-msg">No resolved feedback episodes in this lookback window.</td></tr>`;
+      } else {
+        tagBody.innerHTML = byTag.map(t => `
+          <tr>
+            <td><b>${escapeHtml(t.tag)}</b></td>
+            <td><span class="badge ${t.vote === 'VETO' ? 'red' : 'green'}">${escapeHtml(t.vote)}</span></td>
+            <td>${t.n}</td>
+            <td>${fmtPct(t.win_pct)}</td>
+            <td class="${clsSign(t.ev_r)}">${fmtR(t.ev_r, 3)}</td>
+            <td class="${clsSign(t.net_r)}">${fmtR(t.net_r, 2)}</td>
+            <td class="${clsSign(t.saved_r)}">${t.saved_r !== null && t.saved_r !== undefined ? fmtR(t.saved_r, 2) : "--"}</td>
+          </tr>`).join("");
+      }
+
+      // Time-of-Day Table
+      const todBody = document.getElementById("todBody");
+      todBody.innerHTML = (data.time_of_day || []).map(b => `
+        <tr>
+          <td><b>${escapeHtml(b.bucket)}</b></td>
+          <td>${b.n}</td>
+          <td>${fmtPct(b.win_pct)}</td>
+          <td class="${clsSign(b.ev_r)}">${fmtR(b.ev_r, 3)}</td>
+          <td class="${clsSign(b.net_r)}">${fmtR(b.net_r, 2)}</td>
+        </tr>`).join("");
+    }
+
+    async function loadAnalytics() {
+      const daysVal = document.getElementById("lookbackSelect").value;
+      const qs = daysVal ? `?days=${encodeURIComponent(daysVal)}` : "";
+      try {
+        const res = await fetch(`/api/analytics${qs}`);
+        const data = await res.json();
+        renderAnalytics(data);
+      } catch (e) {
+        document.getElementById("metaLine").textContent = "Failed to load /api/analytics (check sidecar server).";
+      }
+    }
+
+    loadAnalytics();
+  </script>
+</body>
+</html>

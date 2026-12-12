@@ -32,7 +32,7 @@ import csv
 import json
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import joblib
 import numpy as np
@@ -43,6 +43,8 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from analytics_engine import compute_analytics
+from feedback_store import FEATURE_LABELS, FeedbackStore, format_feature_label
 from intraday_levels import (
     TP1_TREND_SHORT_SPECS,
     add_intraday_level_columns,
@@ -109,142 +111,6 @@ class FeedbackRequest(BaseModel):
     note: str = ""
 
 
-class FeedbackStore:
-    r"""
-    Persists human-in-the-loop alert feedback (with full 137-feature snapshots)
-    to `data/feedback_episodes.jsonl` and checks live alerts against past VETO
-    fingerprints using cosine similarity in each specialist's scaled feature space.
-    """
-
-    def __init__(self, path: Path):
-        self.path = path
-        self.episodes: list[dict[str, Any]] = []
-        self._load()
-
-    def _load(self) -> None:
-        if not self.path.exists():
-            return
-        with self.path.open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if line:
-                    try:
-                        self.episodes.append(json.loads(line))
-                    except Exception:
-                        pass
-
-    @staticmethod
-    def _episode_match_key(ep: dict[str, Any]) -> tuple[str, str, str]:
-        return (
-            str(ep.get("trading_day", "") or ""),
-            str(ep.get("time_et", "") or ""),
-            str(ep.get("spec_key", "") or ""),
-        )
-
-    def _rewrite_file(self) -> None:
-        r"""Atomically rewrite the JSONL file from in-memory episodes."""
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
-        with tmp_path.open("w", encoding="utf-8") as f:
-            for ep in self.episodes:
-                f.write(json.dumps(ep) + "\n")
-        tmp_path.replace(self.path)
-
-    def save_episode(self, episode: dict[str, Any]) -> bool:
-        r"""
-        Insert a new feedback episode or update an existing one in-place
-        (matched by trading_day, time_et, spec_key). Returns True if an
-        existing episode was updated, False if a new episode was appended.
-        """
-        key = self._episode_match_key(episode)
-        existing_idx = None
-        if all(key):
-            for idx in range(len(self.episodes) - 1, -1, -1):
-                if self._episode_match_key(self.episodes[idx]) == key:
-                    existing_idx = idx
-                    break
-        else:
-            aid = episode.get("alert_id")
-            for idx in range(len(self.episodes) - 1, -1, -1):
-                ep = self.episodes[idx]
-                if (
-                    ep.get("alert_id") == aid
-                    and ep.get("time_et") == episode.get("time_et")
-                    and ep.get("spec_key") == episode.get("spec_key")
-                ):
-                    existing_idx = idx
-                    break
-
-        if existing_idx is not None:
-            prev = self.episodes[existing_idx]
-            if not episode.get("features") and prev.get("features"):
-                episode = {**episode, "features": prev["features"]}
-            self.episodes[existing_idx] = episode
-            self._rewrite_file()
-            return True
-
-        self.episodes.append(episode)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(episode) + "\n")
-        return False
-
-    def find_veto_match(
-        self,
-        spec_key: str,
-        spec: dict[str, Any],
-        X_spec: pd.DataFrame,
-        min_sim: float = 0.72,
-    ) -> dict[str, Any] | None:
-        r"""Compare current bar against saved VETO episodes for the same specialist."""
-        vetoes = [
-            e for e in self.episodes
-            if e.get("vote") == "VETO" and e.get("spec_key") == spec_key and e.get("features")
-        ]
-        if not vetoes:
-            return None
-
-        model = spec["model"]
-        feats = spec["features"]
-        if not hasattr(model, "named_steps"):
-            return None
-
-        try:
-            prep = model[:-1]  # Imputer + RobustScaler from the trained pipeline
-            cur_vec = np.asarray(prep.transform(X_spec), dtype=float).ravel()
-            cur_norm = np.linalg.norm(cur_vec)
-            if cur_norm < 1e-9:
-                return None
-
-            best_sim = -1.0
-            best_ep = None
-            for ep in vetoes:
-                ep_df = pd.DataFrame(
-                    [[ep["features"].get(f, np.nan) for f in feats]],
-                    columns=feats,
-                )
-                ep_vec = np.asarray(prep.transform(ep_df), dtype=float).ravel()
-                ep_norm = np.linalg.norm(ep_vec)
-                if ep_norm < 1e-9:
-                    continue
-                sim = float(np.dot(cur_vec, ep_vec) / (cur_norm * ep_norm))
-                if sim > best_sim:
-                    best_sim = sim
-                    best_ep = ep
-
-            if best_ep is not None and best_sim >= min_sim:
-                return {
-                    "similarity": round(best_sim * 100, 1),
-                    "tag": best_ep.get("tag", "VETO"),
-                    "note": best_ep.get("note", ""),
-                    "ref_time": f"{best_ep.get('trading_day', '')} {best_ep.get('time_et', '')}".strip(),
-                    "ref_outcome": best_ep.get("outcome", "UNKNOWN"),
-                }
-        except Exception:
-            return None
-        return None
-
-
 app = FastAPI(title="NQ Quant Copilot Sidecar")
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(exist_ok=True)
@@ -252,6 +118,7 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 JOURNAL_DIR = DATA_DIR / "journal"
 JOURNAL_DIR.mkdir(parents=True, exist_ok=True)
 JOURNAL_HTML_PATH = BASE_DIR / "journal.html"
+ANALYTICS_HTML_PATH = BASE_DIR / "analytics.html"
 app.mount("/journal_files", StaticFiles(directory=str(JOURNAL_DIR)), name="journal_files")
 
 
@@ -276,8 +143,13 @@ class AlertTracker:
     and 2-tick slippage deduction).
     """
 
-    def __init__(self, slippage_pts: float = 0.50):
+    def __init__(
+        self,
+        slippage_pts: float = 0.50,
+        on_resolve_cb: Callable[[dict[str, Any]], None] | None = None,
+    ):
         self.slippage_pts = slippage_pts
+        self.on_resolve_cb = on_resolve_cb
         self.reset()
 
     def reset(self) -> None:
@@ -387,7 +259,7 @@ class AlertTracker:
                         a["early_cut_px"] = round_tick(close_px)
 
             if resolved_now:
-                self._log_resolved(a)
+                self._handle_resolved(a)
 
             # Advisory TP1 (+1.0R) 50% scale-out + breakeven runner accounting
             # (strictly separate from official SL/TP accounting above)
@@ -479,7 +351,7 @@ class AlertTracker:
                 a["runner_exit_px"] = a["exit_px"]
                 a["runner_exit_time_et"] = time_str
                 a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
-            self._log_resolved(a)
+            self._handle_resolved(a)
             closed.append(dict(a))
         return closed
 
@@ -498,6 +370,15 @@ class AlertTracker:
             "shadow_count": sum(1 for a in self.alerts if str(a.get("tier", "")).upper() == "SHADOW"),
             "total_alerts": len(self.alerts),
         }
+
+    def _handle_resolved(self, a: dict[str, Any]) -> None:
+        r"""Persist resolved LIVE_NT8 alerts to CSV and backfill feedback outcomes."""
+        self._log_resolved(a)
+        if a.get("mode") == "LIVE_NT8" and self.on_resolve_cb is not None:
+            try:
+                self.on_resolve_cb(a)
+            except Exception as exc:
+                print(f"[AlertTracker WARN] on_resolve_cb failed: {exc!r}")
 
     def _log_resolved(self, a: dict[str, Any]) -> None:
         if a.get("mode") != "LIVE_NT8":
@@ -544,7 +425,18 @@ class CopilotState:
     def __init__(self):
         self.bundle: dict[str, Any] = joblib.load(BUNDLE_PATH)
         slip = float(self.bundle["config"].get("slippage_pts", 0.50))
-        self.tracker = AlertTracker(slippage_pts=slip)
+        self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
+        self.tracker = AlertTracker(
+            slippage_pts=slip,
+            on_resolve_cb=lambda a: self.feedback.update_episode_outcome(
+                trading_day=str(a.get("trading_day", "") or ""),
+                time_et=str(a.get("time_et", "") or ""),
+                spec_key=str(a.get("spec_key", "") or ""),
+                alert_id=a.get("id"),
+                outcome=str(a.get("status", "UNKNOWN") or "UNKNOWN"),
+                net_r=safe_float(a.get("net_r", 0.0)),
+            ),
+        )
         self.risk_config: dict[str, Any] = load_risk_config(RISK_CONFIG_PATH)
         self.ui_clients: set[WebSocket] = set()
         self.replay_df: pd.DataFrame | None = None
@@ -556,7 +448,6 @@ class CopilotState:
         self.engine_1s = Live1sSpecialistEngine(self.bundle, DATA_DIR / "NQ_1min_features.parquet")
         self.last_live_payload: dict[str, Any] | None = None
         self.last_bar_payload: dict[str, Any] | None = None
-        self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
         self.news_wire = BreakingNewsWire(
             DATA_DIR / "breaking_news_log.jsonl",
@@ -603,53 +494,6 @@ def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
     if 9 * 60 + 30 <= mod <= 16 * 60:
         return True, "09:30-16:00 RTH"
     return False, "OFF-WINDOW"
-
-
-FEATURE_LABELS = {
-    "vwap_z": "VWAP Z",
-    "abs_vwap_z": "|VWAP Z|",
-    "dist_to_vwap_atr": "Room to VWAP (ATR)",
-    "vwap_band_level": "VWAP Band",
-    "atr_14": "ATR(14)",
-    "atr_rel_30": "Rel ATR(30)",
-    "prob_chop": "P(Chop)",
-    "prob_trend_up": "P(Trend Up)",
-    "prob_trend_down": "P(Trend Down)",
-    "idx_align_5m": "5m Idx Align",
-    "idx_burst_align_15s": "15s Burst Align",
-    "bars_in_bull_stack": "Bull Stack Bars",
-    "bars_in_bear_stack": "Bear Stack Bars",
-    "body_ratio": "Candle Body %",
-    "upper_wick_ratio": "Upper Wick %",
-    "lower_wick_ratio": "Lower Wick %",
-    "close_pos_in_bar": "Close Pos",
-    "bar_range_atr": "Bar Range (ATR)",
-    "delta_div_long": "Long Delta Div",
-    "delta_div_short": "Short Delta Div",
-}
-
-
-def format_feature_label(feat: str) -> str:
-    r"""Convert raw model feature names into compact, readable dashboard labels."""
-    if feat in FEATURE_LABELS:
-        return FEATURE_LABELS[feat]
-    label = (
-        feat.replace("nq_b_", "NQ ")
-        .replace("es_b_", "ES ")
-        .replace("ym_b_", "YM ")
-        .replace("nq_m_", "NQ ")
-        .replace("es_m_", "ES ")
-        .replace("ym_m_", "YM ")
-        .replace("dlt_ratio_", "Delta ")
-        .replace("delta_ratio_", "Delta ")
-        .replace("dlt_accel_15s_vs_60s", "15s/60s Accel")
-        .replace("ntr_share_15s", "15s Tape Share")
-        .replace("large_ntr_", "Large Prints ")
-        .replace("spread_", "Spread ")
-        .replace("ema_spread_", "EMA Spread ")
-        .replace("_", " ")
-    )
-    return label.strip()
 
 
 def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec: pd.DataFrame) -> dict[str, Any]:
@@ -1124,6 +968,26 @@ class EpisodePatch(BaseModel):
 async def serve_journal():
     r"""Serve the separate EOD Voice & Trade Journal tab."""
     return HTMLResponse(JOURNAL_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@app.get("/analytics", response_class=HTMLResponse)
+async def serve_analytics():
+    r"""Serve the read-only Live Calibration & Feedback Analytics dashboard."""
+    return HTMLResponse(ANALYTICS_HTML_PATH.read_text(encoding="utf-8"))
+
+
+@app.get("/api/analytics")
+async def get_analytics(days: int | None = None, tier: str | None = None):
+    r"""Read-only live calibration scorecard, feedback audit, and equity curves."""
+    payload = await asyncio.to_thread(
+        compute_analytics,
+        ALERTS_CSV_PATH,
+        FEEDBACK_LOG_PATH,
+        days=days,
+        tier=tier,
+        bundle=state.bundle,
+    )
+    return JSONResponse(payload)
 
 
 @app.post("/api/voice/toggle")

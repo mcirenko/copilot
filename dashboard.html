@@ -333,6 +333,7 @@
       <button id="muteBtn" onclick="toggleMute()">Sound: ON</button>
       <button id="recBtn" class="rec-btn" onclick="toggleVoiceRec()" title="Global hotkey: Ctrl+Shift+Space">🎙 Voice Note</button>
       <a class="journal-link" href="/journal" target="_blank">Journal ↗</a>
+      <a class="journal-link" href="/analytics" target="_blank">Analytics ↗</a>
     </div>
   </div>
 
@@ -717,9 +718,14 @@
         .join("");
 
       const m = a.veto_match;
-      const vm = m
-        ? `<div class="veto-warn">⚠ ${m.similarity}% MATCH TO PAST VETO [${escapeHtml(m.tag)}] (${escapeHtml(m.ref_time)}, ${escapeHtml(m.ref_outcome)}): "${escapeHtml(m.note || 'No note')}"</div>`
-        : "";
+      let vm = "";
+      if (m) {
+        const cntTxt = (m.match_count && m.match_count > 1) ? ` · ${m.match_count} similar vetoes` : "";
+        const drvTxt = (Array.isArray(m.top_shared_features) && m.top_shared_features.length > 0)
+          ? ` · Drivers: ${m.top_shared_features.map(f => escapeHtml(f)).join(", ")}`
+          : "";
+        vm = `<div class="veto-warn">⚠ ${m.similarity}% MATCH TO PAST VETO [${escapeHtml(m.tag)}] (${escapeHtml(m.ref_time)}, ${escapeHtml(m.ref_outcome)})${cntTxt}${drvTxt}: "${escapeHtml(m.note || 'No note')}"</div>`;
+      }
 
       let magHtml = "";
       if (a.magnet_text) {

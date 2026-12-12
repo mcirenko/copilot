@@ -5,7 +5,7 @@
 
 - **Primary Goal:** High-signal, low-overfit intraday alerts (06:00–16:00 ET) with strict macro-news defense, chart-level execution overlays, and structured human feedback logging.
 - **Root Directory:** `C:\Users\Freedom\Documents\Business\Trading\quants\copilot`
-- **Local Server:** `http://127.0.0.1:8000` (`GET /`, `GET /journal`, `WS /ws/ui`, `WS /ws/nt8`)
+- **Local Server:** `http://127.0.0.1:8000` (`GET /`, `GET /journal`, `GET /analytics`, `GET /api/analytics`, `WS /ws/ui`, `WS /ws/nt8`)
 
 ---
 
@@ -17,6 +17,8 @@
 - `live_1s_engine.py` — Multi-specialist 1-second intrabar engine (`short_ema9_pb_1s` [LIVE], `long_5m_ema9_dip_1s` [SHADOW]) using strictly prior closed 1m bear/bull/intraday-level context + real-time 5s/15s/60s order-flow deques.
 - `intraday_levels.py` — Shared zero-lookahead intraday magnet engine (`ETH PDH/PDL`, `ONH/ONL`, 60m `IBH/IBL`, `VWAP` & `±1σ`/`±2σ`), blocking-magnet detection (`MAGNET @ ...`), and `PRE-OPEN SCALP` (`09:15–09:29 ET`) tagging.
 - `risk_sizer.py` — Stateless fixed-dollar CME contract sizer (`NQ = $20/pt`, `MNQ = $2/pt`, floor-only budget guarantee, `OVER_RISK` guard, `AUTO`/`MNQ_ONLY`/`NQ_ONLY` modes, persisted to `data/risk_config.json`).
+- `feedback_store.py` — Human-in-the-loop VETO/APPROVE episode persistence (`data/feedback_episodes.jsonl`), `|coef_|`-weighted cosine VETO matcher (`match_count` + top-3 shared feature drivers), and atomic outcome backfill on live alert resolution.
+- `analytics_engine.py` — Strictly read-only live calibration scorecard (per-specialist vs. OOF/Lockbox baselines, `HEALTHY`/`DRIFT WARNING`/`READY FOR PROMOTION REVIEW`/`COLLECTING` badges), VETO/APPROVE & reason-tag value-add (`saved_r`), time-of-day ET breakdown, and cumulative Net R equity curves (`/api/analytics`).
 - `news_calendar.py` — Weekly USD ForexFactory calendar blackout manager (`-3m` to `+2m` alert suppression).
 - `news_wire.py` — Live breaking macro news wire with 2-minute `CRITICAL` auto-pause.
 - `voice_journal.py` — Push-to-talk voice note recorder/transcriber (`Ctrl+Shift+Space`), syncing chart snapshots and 137-feature context to `data/journal/`.
@@ -24,6 +26,7 @@
 ### Frontend
 - `dashboard.html` — Single-file live trading dashboard (Breaking News Wire, Regime Engine v2, Active Alert Log with mandatory-reason Veto/Approve feedback, Specialist cards, category-specific WebAudio chimes).
 - `journal.html` — Separate EOD Voice & Trade Journal UI (`/journal`).
+- `analytics.html` — Offline-safe, read-only Live Calibration & Feedback Analytics dashboard (`/analytics`).
 
 ### NinjaTrader 8 (C# Indicators)
 *(Edit in repo / sync to NT8 `Indicators` folder, then press `F5` in NinjaScript Editor to compile.)*
@@ -77,9 +80,9 @@
    - Replaced binary `30 ATR` MINIS/MICROS cutoff with per-specialist CME contract sizing ([risk_sizer.py](file:///c:/Users/Freedom/Documents/Business/Trading/quants/copilot/risk_sizer.py), `/api/risk_config`, `data/risk_config.json`), floor-only budget guarantee, `OVER_RISK` guard, `AUTO` achievable-risk efficiency switchover, live Dashboard topbar/card/log UI, NT8 overlay `sizing_label`, and atomic `live_alerts_log.csv` migration.
 3. **Research `long_ema9_pb_1s` (DONE — Frozen in `SHADOW` `>= p85`):**
    - Direct 1s 1m-EMA9 bull mirror rejected; `long_5m_ema9_dip_1s` (`1.5/2.5 ATR`, 30m, `CORE_LEVELS_39`, enforced A+ only `>= p85`) deployed in `SHADOW` (bundle v1.2) with `< 1e-6` wall-clock feature parity; awaiting 30–50 live shadow trades in `live_alerts_log.csv` as true untouched OOS gate. Future bull-side alpha work should target **structural breakout/retest archetypes** (Opening Range, IBH/ONH break-and-hold, or fresh bull-stack continuation on a 45–60m horizon) rather than 1s dip-buying.
-4. **Weighted VETO Matcher & Rolling Live Calibration:**
-   - Weight `FeedbackStore.find_veto_match()` cosine similarity by `abs(est.coef_)` so noisy features don't dilute structural matches.
-   - Build a lightweight rolling calibration report comparing `live_alerts_log.csv` against OOF/Lockbox baselines.
+4. **Weighted VETO Matcher & Rolling Live Calibration (DONE):**
+   - Extracted `FeedbackStore` into [feedback_store.py](file:///c:/Users/Freedom/Documents/Business/Trading/quants/copilot/feedback_store.py) with `|coef_|`-weighted cosine similarity (`match_count`, top-3 shared feature drivers, uniform fallback for non-linear models) and atomic outcome backfill on `AlertTracker` resolution (`update_on_bar` & `close_remaining_eod`).
+   - Built read-only [analytics_engine.py](file:///c:/Users/Freedom/Documents/Business/Trading/quants/copilot/analytics_engine.py), `GET /api/analytics`, and offline-safe [analytics.html](file:///c:/Users/Freedom/Documents/Business/Trading/quants/copilot/analytics.html) (`/analytics`) covering specialist calibration scorecards & advisory badges, VETO/APPROVE reason-tag value-add (`saved_r`), time-of-day ET buckets, and Actionable vs. Shadow equity curves.
 5. **NT8 Position Sync & Confluence Merging:**
    - Stream flat/long/short position state from NT8 so management chimes (`CUT? 3m`, `TP1 HIT`) only fire for active positions.
    - Merge/boost aligned alerts firing within 60–90 seconds.
@@ -91,9 +94,10 @@
 # Run the live sidecar & dashboard (http://127.0.0.1:8000)
 python copilot_server.py
 
-# Run offline hypothesis, SL, risk sizer & 1s feature parity tests
+# Run offline hypothesis, SL, risk sizer, 1s feature parity & Pillar 4 analytics tests
 python test_feedback_hypotheses.py
 python test_sl_tightening.py
 python test_risk_sizer.py
 python test_long_1s_parity.py
+python test_pillar4_analytics.py
 ```
