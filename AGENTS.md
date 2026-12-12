@@ -1,0 +1,93 @@
+# FERUZA — NQ Quant Copilot (`AGENTS.md`)
+
+## 1. Project Overview
+**Feruza** is a human-in-the-loop quantitative trading copilot for E-mini / Micro E-mini Nasdaq-100 futures (**NQ / MNQ**), built on a local Python/FastAPI sidecar, a real-time browser dashboard, and NinjaTrader 8 (NT8) C# indicators.
+
+- **Primary Goal:** High-signal, low-overfit intraday alerts (06:00–16:00 ET) with strict macro-news defense, chart-level execution overlays, and structured human feedback logging.
+- **Root Directory:** `C:\Users\Freedom\Documents\Business\Trading\quants\copilot`
+- **Local Server:** `http://127.0.0.1:8000` (`GET /`, `GET /journal`, `WS /ws/ui`, `WS /ws/nt8`)
+
+---
+
+## 2. Repository & Architecture Map
+
+### Core Runtime (Python)
+- `copilot_server.py` — FastAPI + Uvicorn sidecar. Runs Regime Engine v2 + 1m specialists (`score_row`), tracks live/replay alert outcomes (`AlertTracker`), manages `/ws/nt8` and `/ws/ui` (with `session_sync` hydration), and persists feedback/alert logs.
+- `live_feature_engine.py` — Builds real-time 3-index (NQ, ES, YM) 1m + rolled-up 1s microstructure features from NT8 live/warmup bars.
+- `live_1s_engine.py` — Runs the 1-second intrabar specialist (`short_ema9_pb_1s`) using strictly prior closed 1m structural context + real-time 5s/15s/60s order-flow deques.
+- `news_calendar.py` — Weekly USD ForexFactory calendar blackout manager (`-3m` to `+2m` alert suppression).
+- `news_wire.py` — Live breaking macro news wire with 2-minute `CRITICAL` auto-pause.
+- `voice_journal.py` — Push-to-talk voice note recorder/transcriber (`Ctrl+Shift+Space`), syncing chart snapshots and 137-feature context to `data/journal/`.
+
+### Frontend
+- `dashboard.html` — Single-file live trading dashboard (Breaking News Wire, Regime Engine v2, Active Alert Log with mandatory-reason Veto/Approve feedback, Specialist cards, category-specific WebAudio chimes).
+- `journal.html` — Separate EOD Voice & Trade Journal UI (`/journal`).
+
+### NinjaTrader 8 (C# Indicators)
+*(Edit in repo / sync to NT8 `Indicators` folder, then press `F5` in NinjaScript Editor to compile.)*
+- `CopilotStreamer.cs` — Single-chart multi-instrument (NQ/ES/YM) WebSocket streamer (`ws://127.0.0.1:8000/ws/nt8`). Sends chunked 1m warmup bars, live 1m bars with 1s quote-test order flow, and live 1s NQ bars.
+- `CopilotOverlay.cs` — Display-only NQ/MNQ chart overlay (`ws://127.0.0.1:8000/ws/ui`). Draws Entry / SL / TP lines, `[CUT? 3m]` advisory tags, and top-right active alert banner; auto-clears on resolution and hydrates via `session_sync`.
+
+### Key Data & Logs (`data/`)
+- `copilot_live_bundle.joblib` — Active production model bundle (Regime v2 + 1m & 1s specialists + OOF quantiles/thresholds).
+- `NQ_1min_features.parquet`, `ES_1min_features.parquet`, `YM_1min_features.parquet` — Historical 1m base datasets.
+- `NQ_1s_micro.parquet`, `ES_1s_micro.parquet`, `YM_1s_micro.parquet` — Historical 1s microstructure datasets.
+- `task2_1s_transition_ema9.csv` — 1s EMA9 pullback research dataset (includes `0.75/0.75`, `0.75/1.0`, `1.0/1.0`, `1.0/1.5` Net R columns).
+- `feedback_episodes.jsonl` — Human-in-the-loop VETO/APPROVE episodes with full feature snapshots (used by `FeedbackStore.find_veto_match()`).
+- `live_alerts_log.csv` — Resolved `LIVE_NT8` alert outcomes.
+- `journal/<YYYY-MM-DD>/episodes.jsonl` — Voice journal episodes with outcomes and feature snapshots.
+
+---
+
+## 3. Active Specialist Portfolio & Guardrails
+
+| Specialist Key | Title | Side | Tier | SL / TP (ATR) | Active Rules & Guardrails |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `short_ema9_pb_1s` | Short EMA9 Pullback (1s) | SHORT | **LIVE** | `1.0 / 1.5` | 1s intrabar EMA9 rejection in `bear_stack` or `is_transition_bear`; `dlt_5s <= -0.15`; 180s cooldown. |
+| `short_fb_stop1.0` | Short Fresh Break | SHORT | **LIVE** | `1.0 / 2.0` | MTF bear stack break. **Advisory `CUT? 3m` badge + low warning tone** if bar-3 close is `<= -0.25 ATR` (official SL/TP tracking stays untouched). |
+| `long_mr_stop1.5` | Long VWAP Mean-Rev | LONG | **CONDITIONAL** | `1.5 / 2.0` | Hard veto: `bear_1m2m` stack. **Enforced A+ only (`>= p85`)**. |
+| `short_mr_stop1.5` | Short VWAP Mean-Rev | SHORT | **SHADOW** | `1.5 / 2.0` | Paper-observe only (no chime, excluded from Actionable Net R & NT8 overlay unless `ShowShadowAlerts=true`). **Hard gate: `prob_trend_up < 0.75`**. |
+
+### Validated Findings — DO NOT Re-Introduce / Overfit
+- **Do NOT tighten fixed SL distances:** Offline Dev/Lockbox sweeps proved tighter fixed stops (`0.50` / `0.75 ATR`) destroy Lockbox ATR expectancy across all 4 specialists because winners routinely breathe into NQ's noise floor (`short_fb` p75 MAE = `0.63 ATR`; MR p75 MAE = `0.86–0.87 ATR`). Control dollar pain via contract sizing, not tighter fixed stops.
+- **Do NOT veto `short_ema9_pb_1s` on positive 1m/2m EMA9 slopes or positive ES 5m delta:** Offline Dev/Lockbox tests showed both slices *outperform* baseline (`+0.40R` and `+0.21R` Lockbox EV).
+- **Do NOT add a hard `room_to_support_atr` cutoff on `short_ema9_pb_1s`:** High-EV winners routinely fire with `~0.17 ATR` room to nearby support.
+
+---
+
+## 4. Quant & Engineering Discipline (Mandatory)
+1. **Strict Dev vs. Lockbox Validation:** Never promote a new specialist, filter, or exit rule based on a single day's live trades. Validate offline on **Dev** vs. the **30-day Lockbox** (measuring both `EV(R)` and `EV(ATR)` / `TotATR`).
+2. **Zero Lookahead:** All 1s features referencing 1m/2m/5m structure must use strictly prior closed 1m bars (`.shift(1)`).
+3. **Conservative Outcome Accounting:** Same-bar SL + TP touch always resolves as `SL HIT`; deduct 2-tick (`0.50 pt`) slippage on all evaluations.
+4. **Reconnect-Safe State:** Never wipe `AlertTracker` on same-day `/ws/nt8` reconnects; only reset on a new trading day or Replay start. Always hydrate new `/ws/ui` clients via `session_sync`.
+5. **Code Style:** Use raw `r"""..."""` docstrings in Python files to avoid escape-sequence warnings on Windows paths. Keep `dashboard.html` self-contained (single file).
+
+---
+
+## 5. Priority Roadmap (Next Pillars)
+1. **Level-Aware TP1 & Magnet Warnings (High Impact / Low Effort):**
+   - Compute live distance to key intraday magnets (`±1σ` VWAP, PDH/PDL, ONH/ONL, IBH/IBL). Surface a `MAGNET @ ...` warning when a fixed TP sits past a nearby magnet.
+   - Plot `TP1 (+1.0R)` on trend shorts (`short_ema9_pb_1s`, `short_fb_stop1.0`) for mechanical 50% scale-out + breakeven runner management.
+   - Tag `09:15–09:29 ET` alerts as `PRE-OPEN SCALP`.
+2. **Fixed-Dollar Risk / Contract Sizer (High Impact / Low Effort):**
+   - Replace the binary `30 ATR` MINIS/MICROS cutoff with exact contract count sizing (e.g., `risk_usd / (stop_atr * atr_14 * point_value)`).
+3. **Research `long_ema9_pb_1s` (Very High Impact / Medium Effort):**
+   - Mirror `research_task2_1s_transition_ema9.py` for 1-second bull-trend EMA9 pullbacks (`bull_stack` / `is_transition_bull`) with `+2s` latency and Lockbox validation to close the directional gap.
+4. **Weighted VETO Matcher & Rolling Live Calibration:**
+   - Weight `FeedbackStore.find_veto_match()` cosine similarity by `abs(est.coef_)` so noisy features don't dilute structural matches.
+   - Build a lightweight rolling calibration report comparing `live_alerts_log.csv` against OOF/Lockbox baselines.
+5. **NT8 Position Sync & Confluence Merging:**
+   - Stream flat/long/short position state from NT8 so management chimes (`CUT? 3m`, `TP1 HIT`) only fire for active positions.
+   - Merge/boost aligned alerts firing within 60–90 seconds.
+
+---
+
+## 6. Common Commands
+```powershell
+# Run the live sidecar & dashboard (http://127.0.0.1:8000)
+python copilot_server.py
+
+# Run offline hypothesis & SL studies
+python test_feedback_hypotheses.py
+python test_sl_tightening.py
+```
