@@ -74,6 +74,27 @@ TIME_BUCKETS: list[tuple[str, int, int]] = [
 ]
 
 UNRESOLVED_OUTCOMES = {"", "OPEN", "UNKNOWN", "PENDING", "NONE"}
+DEFAULT_SLIPPAGE_PTS = 0.50
+
+
+def _derive_net_pts(
+    raw_net_pts: Any,
+    entry_px: Any,
+    exit_px: Any,
+    side: str,
+    slippage_pts: float = DEFAULT_SLIPPAGE_PTS,
+) -> float | None:
+    r"""Return finite net_pts if logged, else derive from entry_px/exit_px/side minus slippage."""
+    parsed = _parse_float(raw_net_pts)
+    if parsed is not None:
+        return round(parsed, 2)
+    epx = _parse_float(entry_px)
+    xpx = _parse_float(exit_px)
+    if epx is None or xpx is None:
+        return None
+    s_u = str(side or "").strip().upper()
+    raw = (xpx - epx) if s_u == "LONG" else (epx - xpx)
+    return round(raw - slippage_pts, 2)
 
 
 def _parse_float(val: Any) -> float | None:
@@ -139,6 +160,13 @@ def _load_alerts_csv(csv_path: Path) -> list[dict[str, Any]]:
                 tier = str(r.get("tier", "") or "").strip().upper()
                 if not tier and spec_key in BASELINE_BENCHMARKS:
                     tier = BASELINE_BENCHMARKS[spec_key]["tier"]
+                side = str(r.get("side", "") or "").strip().upper() or BASELINE_BENCHMARKS.get(spec_key, {}).get("side", "")
+                net_pts = _derive_net_pts(
+                    r.get("net_pts"),
+                    r.get("entry_px"),
+                    r.get("exit_px"),
+                    side,
+                )
                 rows.append({
                     "_idx": idx,
                     "trading_day": str(r.get("trading_day", "") or "").strip(),
@@ -146,12 +174,12 @@ def _load_alerts_csv(csv_path: Path) -> list[dict[str, Any]]:
                     "spec_key": spec_key,
                     "specialist": str(r.get("specialist", "") or "").strip()
                     or BASELINE_BENCHMARKS.get(spec_key, {}).get("title", spec_key),
-                    "side": str(r.get("side", "") or "").strip().upper()
-                    or BASELINE_BENCHMARKS.get(spec_key, {}).get("side", ""),
+                    "side": side,
                     "tier": tier or "LIVE",
                     "grade": str(r.get("grade", "") or "").strip(),
                     "status": status,
                     "net_r": net_r,
+                    "net_pts": net_pts,
                     "actual_risk_usd": _parse_float(r.get("actual_risk_usd")),
                 })
     except Exception:
@@ -194,6 +222,8 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> tuple[dict[str, Any], 
                 "win_pct": None,
                 "ev_r": None,
                 "net_r": 0.0,
+                "net_pts": 0.0,
+                "avg_pts": None,
                 "profit_factor": None,
                 "avg_win_r": None,
                 "avg_loss_r": None,
@@ -236,6 +266,10 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> tuple[dict[str, Any], 
     last_20 = rs[-20:]
     rolling_20_ev = round(sum(last_20) / len(last_20), 3)
 
+    pts_vals = [float(t["net_pts"]) for t in trades if t.get("net_pts") is not None]
+    net_pts_total = round(sum(pts_vals), 2) if pts_vals else 0.0
+    avg_pts = round(sum(pts_vals) / len(pts_vals), 2) if pts_vals else None
+
     sized_pnls = [
         float(t["actual_risk_usd"]) * float(t["net_r"])
         for t in trades
@@ -252,6 +286,8 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> tuple[dict[str, Any], 
             "win_pct": round(100.0 * len(wins) / n, 1),
             "ev_r": round(sum(rs) / n, 3),
             "net_r": round(sum(rs), 2),
+            "net_pts": net_pts_total,
+            "avg_pts": avg_pts,
             "profit_factor": pf_out,
             "avg_win_r": round(sum(wins) / len(wins), 3) if wins else None,
             "avg_loss_r": round(sum(losses) / len(losses), 3) if losses else None,
@@ -337,8 +373,11 @@ def _filter_by_tier(
 def _build_equity_series(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
     series: list[dict[str, Any]] = []
     cum = 0.0
+    cum_pts = 0.0
     for idx, t in enumerate(trades, start=1):
         cum += float(t["net_r"])
+        p_val = float(t["net_pts"]) if t.get("net_pts") is not None else 0.0
+        cum_pts += p_val
         series.append({
             "idx": idx,
             "trading_day": t["trading_day"],
@@ -348,11 +387,17 @@ def _build_equity_series(trades: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "status": t["status"],
             "net_r": round(float(t["net_r"]), 3),
             "cum_r": round(cum, 3),
+            "net_pts": round(p_val, 2) if t.get("net_pts") is not None else None,
+            "cum_pts": round(cum_pts, 2),
         })
     return series
 
 
-def _compute_feedback_audit(episodes: list[dict[str, Any]]) -> dict[str, Any]:
+def _compute_feedback_audit(
+    episodes: list[dict[str, Any]],
+    alert_pts_lookup: dict[tuple[str, str, str], float] | None = None,
+) -> dict[str, Any]:
+    pts_map = alert_pts_lookup or {}
     resolved: list[dict[str, Any]] = []
     open_count = 0
     for ep in episodes:
@@ -364,31 +409,45 @@ def _compute_feedback_audit(episodes: list[dict[str, Any]]) -> dict[str, Any]:
         if outcome in UNRESOLVED_OUTCOMES or net_r is None:
             open_count += 1
             continue
+        ep_key = (
+            str(ep.get("trading_day", "") or "").strip(),
+            str(ep.get("time_et", "") or "").strip(),
+            str(ep.get("spec_key", "") or "").strip(),
+        )
+        ep_pts = _parse_float(ep.get("net_pts"))
+        if ep_pts is None and all(ep_key):
+            ep_pts = pts_map.get(ep_key)
         resolved.append({
             "vote": vote,
             "tag": str(ep.get("tag", "") or "Other").strip() or "Other",
             "outcome": outcome,
             "net_r": net_r,
-            "spec_key": str(ep.get("spec_key", "") or "").strip(),
+            "net_pts": round(ep_pts, 2) if ep_pts is not None else None,
+            "spec_key": ep_key[2],
         })
 
     def _agg_vote(items: list[dict[str, Any]], include_saved: bool) -> dict[str, Any]:
         n = len(items)
         if n == 0:
-            base = {"n": 0, "win_pct": None, "ev_r": None, "net_r": 0.0}
+            base: dict[str, Any] = {"n": 0, "win_pct": None, "ev_r": None, "net_r": 0.0, "net_pts": None}
             if include_saved:
                 base["saved_r"] = 0.0
+                base["saved_pts"] = None
             return base
         rs = [x["net_r"] for x in items]
+        pts = [x["net_pts"] for x in items if x.get("net_pts") is not None]
         sum_r = sum(rs)
-        out = {
+        sum_pts = round(sum(pts), 2) if pts else None
+        out: dict[str, Any] = {
             "n": n,
             "win_pct": round(100.0 * sum(1 for r in rs if r > 0.0) / n, 1),
             "ev_r": round(sum_r / n, 3),
             "net_r": round(sum_r, 2),
+            "net_pts": sum_pts,
         }
         if include_saved:
             out["saved_r"] = round(-sum_r, 2)
+            out["saved_pts"] = round(-sum_pts, 2) if sum_pts is not None else None
         return out
 
     vetoes = [e for e in resolved if e["vote"] == "VETO"]
@@ -401,7 +460,9 @@ def _compute_feedback_audit(episodes: list[dict[str, Any]]) -> dict[str, Any]:
     by_tag: list[dict[str, Any]] = []
     for (tag, vote), items in tag_groups.items():
         rs = [x["net_r"] for x in items]
+        pts = [x["net_pts"] for x in items if x.get("net_pts") is not None]
         sum_r = sum(rs)
+        sum_pts = round(sum(pts), 2) if pts else None
         by_tag.append({
             "tag": tag,
             "vote": vote,
@@ -409,7 +470,9 @@ def _compute_feedback_audit(episodes: list[dict[str, Any]]) -> dict[str, Any]:
             "win_pct": round(100.0 * sum(1 for r in rs if r > 0.0) / len(items), 1),
             "ev_r": round(sum_r / len(items), 3),
             "net_r": round(sum_r, 2),
+            "net_pts": sum_pts,
             "saved_r": round(-sum_r, 2) if vote == "VETO" else None,
+            "saved_pts": (round(-sum_pts, 2) if sum_pts is not None else None) if vote == "VETO" else None,
         })
     by_tag.sort(key=lambda r: (-r["n"], r["vote"], r["tag"]))
 
@@ -529,18 +592,28 @@ def compute_analytics(
                 "win_pct": None,
                 "ev_r": None,
                 "net_r": 0.0,
+                "net_pts": 0.0,
+                "avg_pts": None,
             })
         else:
             rs = [t["net_r"] for t in b_trades]
+            pts = [float(t["net_pts"]) for t in b_trades if t.get("net_pts") is not None]
             tod_out.append({
                 "bucket": label,
                 "n": n_b,
                 "win_pct": round(100.0 * sum(1 for r in rs if r > 0.0) / n_b, 1),
                 "ev_r": round(sum(rs) / n_b, 3),
                 "net_r": round(sum(rs), 2),
+                "net_pts": round(sum(pts), 2) if pts else 0.0,
+                "avg_pts": round(sum(pts) / len(pts), 2) if pts else None,
             })
 
-    feedback_audit = _compute_feedback_audit(episodes)
+    alert_pts_lookup = {
+        (a["trading_day"], a["time_et"], a["spec_key"]): float(a["net_pts"])
+        for a in raw_alerts
+        if a.get("net_pts") is not None and a["trading_day"] and a["time_et"] and a["spec_key"]
+    }
+    feedback_audit = _compute_feedback_audit(episodes, alert_pts_lookup=alert_pts_lookup)
     unique_days = sorted({a["trading_day"] for a in alerts if a["trading_day"]})
 
     return {

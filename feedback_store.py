@@ -187,14 +187,17 @@ class FeedbackStore:
         alert_id: int | None,
         outcome: str,
         net_r: float,
+        net_pts: float | None = None,
     ) -> int:
         r"""
-        Backfill realized outcome & net_r on matching in-memory feedback episodes
-        and atomically rewrite `feedback_episodes.jsonl`. Returns count updated.
+        Backfill realized outcome, net_r, and optional net_pts on matching
+        in-memory feedback episodes and atomically rewrite `feedback_episodes.jsonl`.
+        Returns count updated.
         """
         key = (str(trading_day or ""), str(time_et or ""), str(spec_key or ""))
         new_outcome = str(outcome or "UNKNOWN")
         new_net_r = round(float(net_r), 3)
+        new_net_pts = round(float(net_pts), 2) if net_pts is not None else None
         updated_count = 0
 
         for ep in self.episodes:
@@ -210,9 +213,12 @@ class FeedbackStore:
                 )
             if not matched:
                 continue
-            if ep.get("outcome") != new_outcome or ep.get("net_r") != new_net_r:
+            pts_changed = new_net_pts is not None and ep.get("net_pts") != new_net_pts
+            if ep.get("outcome") != new_outcome or ep.get("net_r") != new_net_r or pts_changed:
                 ep["outcome"] = new_outcome
                 ep["net_r"] = new_net_r
+                if new_net_pts is not None:
+                    ep["net_pts"] = new_net_pts
                 updated_count += 1
 
         if updated_count > 0:

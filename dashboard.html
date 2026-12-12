@@ -412,6 +412,7 @@
             <span class="badge amber" id="statTo">TO: 0</span>
             <span class="badge blue" id="statOpen">OPEN: 0</span>
             <span class="badge" id="statNetR">Actionable Net R: +0.00R</span>
+            <span class="badge" id="statNetPts">Actionable Net Pts: +0.00 pts</span>
             <span class="badge" id="statMgmtNetR" title="Advisory 50% scale at TP1 (+1.0R) + breakeven runner on trend shorts">50%/BE Net R: +0.00R</span>
           </div>
         </div>
@@ -421,7 +422,7 @@
               <tr>
                 <th>Time ET</th><th>Grade</th><th>Tier</th><th>Specialist</th><th>Side</th>
                 <th>Pct</th><th>Size</th><th>Entry</th><th>Stop</th><th>Target</th>
-                <th>Outcome</th><th>Exit Px</th><th>Exit Time</th><th>Net R</th>
+                <th>Outcome</th><th>Exit Px</th><th>Exit Time</th><th>Net R / Pts</th>
               </tr>
             </thead>
             <tbody id="alertBody"></tbody>
@@ -518,7 +519,7 @@
       editingFeedbackIds.clear();
       warnedEarlyCut.clear();
       warnedTp1Hit.clear();
-      updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0, mgmt_net_r: 0 });
+      updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0, live_net_pts: 0, mgmt_net_r: 0 });
       await fetch(`/api/replay/start?day=${encodeURIComponent(day)}&speed=${speed}`, { method: "POST" });
     }
 
@@ -553,7 +554,9 @@
     function formatNetR(a) {
       const val = Number(a.net_r || 0);
       const sign = val >= 0 ? "+" : "";
-      const txt = `${sign}${val.toFixed(2)}R`;
+      const ptsVal = Number(a.net_pts || 0);
+      const ptsSign = ptsVal >= 0 ? "+" : "";
+      const txt = `${sign}${val.toFixed(2)}R (${ptsSign}${ptsVal.toFixed(2)}p)`;
       let mainHtml;
       if (a.status === "OPEN") {
         mainHtml = `<span style="color:var(--muted);">${txt} (live)</span>`;
@@ -838,6 +841,14 @@
       const rEl = document.getElementById("statNetR");
       rEl.textContent = `Actionable Net R: ${sign}${rVal.toFixed(2)}R`;
       rEl.className = "badge " + (rVal > 0 ? "green" : (rVal < 0 ? "red" : ""));
+
+      const pEl = document.getElementById("statNetPts");
+      if (pEl) {
+        const pVal = Number(st.live_net_pts || 0);
+        const pSign = pVal >= 0 ? "+" : "";
+        pEl.textContent = `Actionable Net Pts: ${pSign}${pVal.toFixed(2)} pts`;
+        pEl.className = "badge " + (pVal > 0 ? "green" : (pVal < 0 ? "red" : ""));
+      }
 
       const mEl = document.getElementById("statMgmtNetR");
       if (mEl) {

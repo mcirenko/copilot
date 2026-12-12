@@ -30,6 +30,7 @@ Design Decisions & Changes from Previous Version:
 import asyncio
 import csv
 import json
+import os
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable
@@ -178,6 +179,7 @@ class AlertTracker:
             "exit_px": None,
             "exit_time_et": None,
             "net_r": 0.0,
+            "net_pts": 0.0,
             "tp1_px": tp1_px,
             "tp1_hit": False,
             "tp1_time_et": None,
@@ -229,22 +231,30 @@ class AlertTracker:
                 a["exit_px"] = a["stop_px"]
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(-1.0 - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
             elif tp_hit:
                 a["status"] = "TP HIT"
                 a["exit_px"] = a["tgt_px"]
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(reward_r - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
             elif a["bars_elapsed"] >= a["horizon_bars"]:
                 a["status"] = "TIMEOUT"
                 a["exit_px"] = round_tick(close_px)
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(mtm_r - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
             else:
-                # Still open: track live floating R (net of friction)
+                # Still open: track live floating R and floating points (net of friction)
                 a["net_r"] = round(mtm_r - friction_r, 3)
+                raw_pts = (close_px - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - close_px)
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
 
                 # Advisory 3m early-invalidation check for Short Fresh Break
                 if (
@@ -340,6 +350,8 @@ class AlertTracker:
             a["exit_px"] = round_tick(close_px)
             a["exit_time_et"] = time_str
             a["net_r"] = round(mtm_r - friction_r, 3)
+            raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+            a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
             if a.get("tp1_px") is None or not a.get("tp1_hit"):
                 a["mgmt_net_r"] = a["net_r"]
                 if a.get("tp1_px") is not None:
@@ -365,6 +377,7 @@ class AlertTracker:
             "to": sum(1 for a in actionable if a["status"] in ("TIMEOUT", "EOD")),
             "open": sum(1 for a in actionable if a["status"] == "OPEN"),
             "live_net_r": round(sum(float(a["net_r"]) for a in closed_act), 2),
+            "live_net_pts": round(sum(float(a.get("net_pts", 0.0)) for a in closed_act), 2),
             "mgmt_net_r": round(sum(float(a.get("mgmt_net_r", a["net_r"])) for a in closed_act), 2),
             "tp1_hits": sum(1 for a in actionable if a.get("tp1_hit")),
             "shadow_count": sum(1 for a in self.alerts if str(a.get("tier", "")).upper() == "SHADOW"),
@@ -386,16 +399,16 @@ class AlertTracker:
         cols = [
             "trading_day", "time_et", "spec_key", "specialist", "side", "tier",
             "grade", "pct_rank", "entry_px", "stop_px", "tgt_px", "status",
-            "exit_px", "exit_time_et", "net_r", "atr_14", "regime",
+            "exit_px", "exit_time_et", "net_r", "net_pts", "atr_14", "regime",
             "sizing_label", "sizing_qty", "actual_risk_usd",
         ]
-        # Atomically migrate legacy 17-column CSV header on first write without losing rows
+        # Atomically migrate legacy CSV headers on first write without losing rows
         if ALERTS_CSV_PATH.exists():
             migrate_rows = None
             with ALERTS_CSV_PATH.open("r", newline="", encoding="utf-8") as rf:
                 reader = csv.DictReader(rf)
                 existing_hdr = list(reader.fieldnames or [])
-                if existing_hdr and "sizing_label" not in existing_hdr:
+                if existing_hdr and any(c not in existing_hdr for c in cols):
                     migrate_rows = list(reader)
             if migrate_rows is not None:
                 tmp_path = ALERTS_CSV_PATH.with_suffix(".csv.tmp")
@@ -404,7 +417,7 @@ class AlertTracker:
                     mw.writeheader()
                     for r in migrate_rows:
                         mw.writerow({c: r.get(c, "") for c in cols})
-                tmp_path.replace(ALERTS_CSV_PATH)
+                os.replace(tmp_path, ALERTS_CSV_PATH)
 
         write_hdr = not ALERTS_CSV_PATH.exists()
         sz = a.get("sizing_info") or {}
@@ -435,6 +448,7 @@ class CopilotState:
                 alert_id=a.get("id"),
                 outcome=str(a.get("status", "UNKNOWN") or "UNKNOWN"),
                 net_r=safe_float(a.get("net_r", 0.0)),
+                net_pts=safe_float(a.get("net_pts", 0.0)),
             ),
         )
         self.risk_config: dict[str, Any] = load_risk_config(RISK_CONFIG_PATH)
@@ -1104,6 +1118,7 @@ async def submit_alert_feedback(alert_id: int, req: FeedbackRequest):
         "pct_rank": target.get("pct_rank", 0.0),
         "outcome": target.get("status", "OPEN"),
         "net_r": target.get("net_r", 0.0),
+        "net_pts": target.get("net_pts", 0.0),
         **fb,
         "features": state.tracker.snapshots.get(alert_id, {}),
     }

@@ -34,10 +34,10 @@
     button:hover, select:hover, a.nav-link:hover { border-color: var(--gold); color: var(--gold); }
 
     .kpi-strip {
-      display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; margin-bottom: 16px;
+      display: grid; grid-template-columns: repeat(7, 1fr); gap: 12px; margin-bottom: 16px;
     }
-    @media (max-width: 1150px) { .kpi-strip { grid-template-columns: repeat(3, 1fr); } }
-    @media (max-width: 640px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+    @media (max-width: 1280px) { .kpi-strip { grid-template-columns: repeat(4, 1fr); } }
+    @media (max-width: 680px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
     .kpi-card {
       background: var(--card); border: 1px solid var(--border); border-radius: 10px;
       padding: 12px 14px;
@@ -119,6 +119,7 @@
   <div class="kpi-strip" id="kpiStrip">
     <div class="kpi-card"><div class="kpi-lbl">Actionable Trades</div><div class="kpi-val" id="kpiActN">--</div><div class="kpi-sub" id="kpiActSub">LIVE + CONDITIONAL</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Actionable Net R</div><div class="kpi-val" id="kpiActNetR">--</div><div class="kpi-sub" id="kpiActEv">EV: --</div></div>
+    <div class="kpi-card"><div class="kpi-lbl">Actionable Net Pts</div><div class="kpi-val" id="kpiActNetPts">--</div><div class="kpi-sub" id="kpiActAvgPts">Avg: --</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Actionable Win %</div><div class="kpi-val" id="kpiActWr">--</div><div class="kpi-sub" id="kpiActWl">TP / SL / TO</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Profit Factor</div><div class="kpi-val" id="kpiActPf">--</div><div class="kpi-sub" id="kpiActPnl">Est PnL: --</div></div>
     <div class="kpi-card"><div class="kpi-lbl">Veto Saved R</div><div class="kpi-val" id="kpiSavedR">--</div><div class="kpi-sub" id="kpiVetoSub">Resolved vetoes</div></div>
@@ -149,7 +150,7 @@
           <tr>
             <th>Specialist</th><th>Tier</th><th>Status</th><th>N</th>
             <th>TP / SL / TO</th><th>Win %</th><th>EV (R)</th><th>Baseline EV</th>
-            <th>Roll-20 EV</th><th>Net R</th><th>PF</th><th>Max Loss Strk</th><th>Est PnL ($)</th>
+            <th>Roll-20 EV</th><th>Net R</th><th>Net Pts</th><th>PF</th><th>Max Loss Strk</th><th>Est PnL ($)</th>
           </tr>
         </thead>
         <tbody id="specBody"></tbody>
@@ -184,7 +185,7 @@
         <table>
           <thead>
             <tr>
-              <th>Window (ET)</th><th>N</th><th>Win %</th><th>EV (R)</th><th>Net R</th>
+              <th>Window (ET)</th><th>N</th><th>Win %</th><th>EV (R)</th><th>Net R</th><th>Net Pts</th>
             </tr>
           </thead>
           <tbody id="todBody"></tbody>
@@ -208,6 +209,13 @@
       const num = Number(val);
       const sign = num > 0 ? "+" : "";
       return `${sign}${num.toFixed(digits)}R`;
+    }
+
+    function fmtPts(val, digits = 2) {
+      if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+      const num = Number(val);
+      const sign = num > 0 ? "+" : "";
+      return `${sign}${num.toFixed(digits)} pts`;
     }
 
     function fmtPct(val) {
@@ -308,7 +316,7 @@
       const actDots = act.map((p, i) => {
         const cx = xPos(i + 1).toFixed(1);
         const cy = yPos(Number(p.cum_r)).toFixed(1);
-        const tip = `#${p.idx} ${p.ts} ${p.spec_key} (${p.status}) ${fmtR(p.net_r, 3)} → Cum ${fmtR(p.cum_r, 2)}`;
+        const tip = `#${p.idx} ${p.ts} ${p.spec_key} (${p.status}) ${fmtR(p.net_r, 3)} (${fmtPts(p.net_pts, 2)}) → Cum ${fmtR(p.cum_r, 2)} (${fmtPts(p.cum_pts, 2)})`;
         return `<circle cx="${cx}" cy="${cy}" r="3.2" fill="${actColor}"><title>${escapeHtml(tip)}</title></circle>`;
       }).join("");
 
@@ -349,6 +357,11 @@
       kNetR.className = `kpi-val ${clsSign(act.net_r)}`;
       document.getElementById("kpiActEv").textContent = `EV: ${fmtR(act.ev_r, 3)}`;
 
+      const kNetPts = document.getElementById("kpiActNetPts");
+      kNetPts.textContent = fmtPts(act.net_pts ?? 0, 2);
+      kNetPts.className = `kpi-val ${clsSign(act.net_pts)}`;
+      document.getElementById("kpiActAvgPts").textContent = `Avg: ${fmtPts(act.avg_pts, 2)}/tr`;
+
       document.getElementById("kpiActWr").textContent = fmtPct(act.win_pct);
       document.getElementById("kpiActWl").textContent = `TP ${act.tp ?? 0} / SL ${act.sl ?? 0} / TO ${act.to_eod ?? 0}`;
 
@@ -358,10 +371,11 @@
       const kSaved = document.getElementById("kpiSavedR");
       kSaved.textContent = fmtR(veto.saved_r ?? 0, 2);
       kSaved.className = `kpi-val ${clsSign(veto.saved_r)}`;
-      document.getElementById("kpiVetoSub").textContent = `${veto.n ?? 0} resolved vetoes (${fb.open_episodes ?? 0} open)`;
+      const savedPtsSub = veto.saved_pts !== null && veto.saved_pts !== undefined ? ` · ${fmtPts(veto.saved_pts, 2)}` : "";
+      document.getElementById("kpiVetoSub").textContent = `${veto.n ?? 0} resolved vetoes${savedPtsSub} (${fb.open_episodes ?? 0} open)`;
 
       document.getElementById("kpiShdN").textContent = shd.n ?? 0;
-      document.getElementById("kpiShdSub").textContent = `Net R: ${fmtR(shd.net_r ?? 0, 2)} · EV: ${fmtR(shd.ev_r, 3)}`;
+      document.getElementById("kpiShdSub").textContent = `Net: ${fmtR(shd.net_r ?? 0, 2)} (${fmtPts(shd.net_pts ?? 0, 1)})`;
 
       renderEquityCurve(data.equity_curve);
 
@@ -383,6 +397,7 @@
             <td title="${escapeHtml(s.baseline_source || '')}">${bmTxt}</td>
             <td class="${clsSign(s.rolling_20_ev_r)}">${fmtR(s.rolling_20_ev_r, 3)}</td>
             <td class="${clsSign(s.net_r)}">${fmtR(s.net_r, 2)}</td>
+            <td class="${clsSign(s.net_pts)}" title="Avg: ${escapeHtml(fmtPts(s.avg_pts, 2))}">${fmtPts(s.net_pts, 2)}</td>
             <td>${fmtPf(s.profit_factor)}</td>
             <td>${s.max_consec_losses}</td>
             <td class="${clsSign(s.est_pnl_usd)}">${fmtUsd(s.est_pnl_usd)}</td>
@@ -401,6 +416,7 @@
           <td class="muted">--</td>
           <td class="${clsSign(act.rolling_20_ev_r)}">${fmtR(act.rolling_20_ev_r, 3)}</td>
           <td class="${clsSign(act.net_r)}">${fmtR(act.net_r, 2)}</td>
+          <td class="${clsSign(act.net_pts)}" title="Avg: ${escapeHtml(fmtPts(act.avg_pts, 2))}">${fmtPts(act.net_pts ?? 0, 2)}</td>
           <td>${fmtPf(act.profit_factor)}</td>
           <td>${act.max_consec_losses ?? 0}</td>
           <td class="${clsSign(act.est_pnl_usd)}">${fmtUsd(act.est_pnl_usd)}</td>
@@ -416,6 +432,7 @@
           <td class="muted">--</td>
           <td class="${clsSign(shd.rolling_20_ev_r)}">${fmtR(shd.rolling_20_ev_r, 3)}</td>
           <td class="${clsSign(shd.net_r)}">${fmtR(shd.net_r, 2)}</td>
+          <td class="${clsSign(shd.net_pts)}" title="Avg: ${escapeHtml(fmtPts(shd.avg_pts, 2))}">${fmtPts(shd.net_pts ?? 0, 2)}</td>
           <td>${fmtPf(shd.profit_factor)}</td>
           <td>${shd.max_consec_losses ?? 0}</td>
           <td class="${clsSign(shd.est_pnl_usd)}">${fmtUsd(shd.est_pnl_usd)}</td>
@@ -454,6 +471,7 @@
           <td>${fmtPct(b.win_pct)}</td>
           <td class="${clsSign(b.ev_r)}">${fmtR(b.ev_r, 3)}</td>
           <td class="${clsSign(b.net_r)}">${fmtR(b.net_r, 2)}</td>
+          <td class="${clsSign(b.net_pts)}" title="Avg: ${escapeHtml(fmtPts(b.avg_pts, 2))}">${fmtPts(b.net_pts ?? 0, 2)}</td>
         </tr>`).join("");
     }
 

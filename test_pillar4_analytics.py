@@ -170,6 +170,7 @@ class TestPillar4Analytics(unittest.TestCase):
                         alert_id=a.get("id"),
                         outcome=str(a.get("status", "UNKNOWN")),
                         net_r=float(a.get("net_r", 0.0)),
+                        net_pts=float(a.get("net_pts", 0.0)),
                     ),
                 )
 
@@ -261,6 +262,7 @@ class TestPillar4Analytics(unittest.TestCase):
                 ep2 = next(e for e in reloaded.episodes if e["spec_key"] == "long_mr_stop1.5")
                 self.assertEqual(ep1["outcome"], "SL HIT")
                 self.assertAlmostEqual(ep1["net_r"], -1.025, places=3)
+                self.assertAlmostEqual(ep1["net_pts"], -20.5, places=2)
                 self.assertEqual(ep2["outcome"], "OPEN")
 
                 # Close remaining EOD -> a2 should backfill to EOD
@@ -270,6 +272,7 @@ class TestPillar4Analytics(unittest.TestCase):
                 ep2_after = next(e for e in reloaded2.episodes if e["spec_key"] == "long_mr_stop1.5")
                 self.assertEqual(ep2_after["outcome"], "EOD")
                 self.assertGreater(ep2_after["net_r"], 0.0)
+                self.assertAlmostEqual(ep2_after["net_pts"], 14.5, places=2)
             finally:
                 cs.ALERTS_CSV_PATH = orig_csv
 
@@ -468,6 +471,122 @@ class TestPillar4Analytics(unittest.TestCase):
             res_5d = ae.compute_analytics(csv_path, fb_path, days=5)
             self.assertEqual(res_5d["rollups"]["shadow"]["n"], 0)
             self.assertGreater(res_5d["rollups"]["actionable"]["n"], 0)
+
+    def test_5_net_pts_math_session_stats_csv_migration_and_legacy_fallback(self):
+        import shutil
+
+        # 5a. Exact LONG and SHORT net_pts on OPEN, TP HIT, SL HIT, TIMEOUT, EOD (0.50 pt slippage)
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "live_alerts_log.csv"
+            orig_csv = cs.ALERTS_CSV_PATH
+            cs.ALERTS_CSV_PATH = csv_path
+            try:
+                tracker = cs.AlertTracker(slippage_pts=0.50)
+
+                def _mk(spec_key, side, tier, entry, stop, tgt, horizon=5, mode="REPLAY", t_et="09:40:00"):
+                    return tracker.register({
+                        "mode": mode, "spec_key": spec_key, "time_et": t_et, "trading_day": "2026-12-12",
+                        "specialist": spec_key, "side": side, "tier": tier, "grade": "A+", "pct_rank": 90.0,
+                        "entry_px": entry, "stop_px": stop, "tgt_px": tgt,
+                        "stop_atr": 1.0, "target_atr": 1.5, "horizon_bars": horizon, "atr_14": 20.0, "regime": "CHOP",
+                    })
+
+                a_long_tp = _mk("long_mr_stop1.5", "LONG", "CONDITIONAL", 25000.0, 24970.0, 25040.0, horizon=5)
+                a_short_sl = _mk("short_fb_stop1.0", "SHORT", "LIVE", 25000.0, 25020.0, 24960.0, horizon=5)
+                a_short_to = _mk("short_ema9_pb_1s", "SHORT", "LIVE", 25000.0, 25050.0, 24925.0, horizon=2)
+                a_long_eod = _mk("long_mr_stop1.5", "LONG", "CONDITIONAL", 25000.0, 24940.0, 25100.0, horizon=10)
+                a_shadow_tp = _mk("short_mr_stop1.5", "SHORT", "SHADOW", 25000.0, 25050.0, 24990.0, horizon=5)
+
+                # Initialized to 0.0 on register
+                self.assertEqual(a_long_tp["net_pts"], 0.0)
+
+                # Bar 1: close=25010 -> LONG floating = +10 - 0.5 = +9.50; SHORT floating = -10 - 0.5 = -10.50
+                #        a_shadow_tp hits TP (low=24985 <= 24990 -> +10 - 0.5 = +9.50, SHADOW excluded from live_net_pts)
+                tracker.update_on_bar(high_px=25015.0, low_px=24985.0, close_px=25010.0, time_str="09:41:00")
+                self.assertEqual(a_long_tp["status"], "OPEN")
+                self.assertAlmostEqual(a_long_tp["net_pts"], 9.50, places=2)
+                self.assertAlmostEqual(a_short_sl["net_pts"], -10.50, places=2)
+                self.assertAlmostEqual(a_short_to["net_pts"], -10.50, places=2)
+                self.assertEqual(a_shadow_tp["status"], "TP HIT")
+                self.assertAlmostEqual(a_shadow_tp["net_pts"], 9.50, places=2)
+                # Shadow TP + OPEN actionable alerts must NOT count toward live_net_pts
+                self.assertEqual(tracker.get_session_stats()["live_net_pts"], 0.0)
+
+                # Bar 2: high=25042, low=24990, close=25012
+                #   - a_long_tp hits TP (25040 - 25000 - 0.5 = +39.50)
+                #   - a_short_sl hits SL (25000 - 25020 - 0.5 = -20.50)
+                #   - a_short_to hits TIMEOUT at close 25012 (25000 - 25012 - 0.5 = -12.50)
+                #   - a_long_eod stays OPEN (25012 - 25000 - 0.5 = +11.50, excluded until closed)
+                tracker.update_on_bar(high_px=25042.0, low_px=24990.0, close_px=25012.0, time_str="09:42:00")
+                self.assertEqual(a_long_tp["status"], "TP HIT")
+                self.assertAlmostEqual(a_long_tp["net_pts"], 39.50, places=2)
+                self.assertEqual(a_short_sl["status"], "SL HIT")
+                self.assertAlmostEqual(a_short_sl["net_pts"], -20.50, places=2)
+                self.assertEqual(a_short_to["status"], "TIMEOUT")
+                self.assertAlmostEqual(a_short_to["net_pts"], -12.50, places=2)
+                self.assertEqual(a_long_eod["status"], "OPEN")
+                self.assertAlmostEqual(a_long_eod["net_pts"], 11.50, places=2)
+                # Closed actionable sum = 39.50 - 20.50 - 12.50 = +6.50
+                self.assertAlmostEqual(tracker.get_session_stats()["live_net_pts"], 6.50, places=2)
+
+                # EOD close at 25025 -> a_long_eod = 25025 - 25000 - 0.5 = +24.50
+                tracker.close_remaining_eod(close_px=25025.0, time_str="16:00:00")
+                self.assertEqual(a_long_eod["status"], "EOD")
+                self.assertAlmostEqual(a_long_eod["net_pts"], 24.50, places=2)
+                self.assertAlmostEqual(tracker.get_session_stats()["live_net_pts"], 31.00, places=2)
+
+                # 5b. Atomic CSV migration on an isolated copy of the real legacy 17-col CSV
+                real_csv = cs.BASE_DIR / "data" / "live_alerts_log.csv"
+                shutil.copy2(real_csv, csv_path)
+                with csv_path.open("r", encoding="utf-8") as rf:
+                    orig_rows = list(csv.DictReader(rf))
+                orig_count = len(orig_rows)
+
+                a_live = _mk(
+                    "short_ema9_pb_1s", "SHORT", "LIVE",
+                    entry=26000.0, stop=26020.0, tgt=25970.0,
+                    horizon=5, mode="LIVE_NT8", t_et="10:15:00",
+                )
+                tracker.update_on_bar(high_px=26005.0, low_px=25968.0, close_px=25975.0, time_str="10:16:00")
+                self.assertEqual(a_live["status"], "TP HIT")
+                self.assertAlmostEqual(a_live["net_pts"], 29.50, places=2)
+
+                with csv_path.open("r", encoding="utf-8") as rf:
+                    migrated_rows = list(csv.DictReader(rf))
+                self.assertEqual(len(migrated_rows), orig_count + 1)
+                self.assertIn("net_pts", migrated_rows[-1])
+                self.assertEqual(migrated_rows[-1]["net_pts"], "29.5")
+                self.assertEqual(migrated_rows[0]["net_pts"], "")  # legacy row preserved intact
+
+                # 5c. Legacy fallback derivation in analytics_engine.py + feedback saved_pts/net_pts
+                fb_path = Path(td) / "feedback_episodes.jsonl"
+                # First legacy row in live_alerts_log.csv: 2026-12-11, 06:21:00, short_mr_stop1.5, SHORT, entry=26073.0, exit=26088.25 -> (26073 - 26088.25) - 0.50 = -15.75 pts
+                with fb_path.open("w", encoding="utf-8") as wf:
+                    wf.write(json.dumps({
+                        "trading_day": "2026-12-11", "time_et": "06:21:00", "spec_key": "short_mr_stop1.5",
+                        "vote": "VETO", "tag": "Fake-Out", "outcome": "TIMEOUT", "net_r": -0.631,
+                    }) + "\n")
+                    wf.write(json.dumps({
+                        "trading_day": "2026-12-12", "time_et": "10:15:00", "spec_key": "short_ema9_pb_1s",
+                        "vote": "APPROVE", "tag": "Clean Confluence", "outcome": "TP HIT", "net_r": 1.475,
+                    }) + "\n")
+
+                an = ae.compute_analytics(csv_path, fb_path)
+                # Legacy row derived points should populate shadow & actionable net_pts/avg_pts & equity cum_pts
+                self.assertNotEqual(an["rollups"]["shadow"]["net_pts"], 0.0)
+                self.assertIsNotNone(an["rollups"]["shadow"]["avg_pts"])
+                self.assertIsNotNone(an["rollups"]["actionable"]["avg_pts"])
+                eq_act = an["equity_curve"]["actionable"]
+                self.assertIn("cum_pts", eq_act[-1])
+                self.assertAlmostEqual(eq_act[-1]["cum_pts"], an["rollups"]["actionable"]["net_pts"], places=2)
+                # Feedback audit should resolve exact saved_pts (+15.75) from legacy CSV fallback and approve net_pts (+29.5)
+                self.assertAlmostEqual(an["feedback_audit"]["veto"]["saved_pts"], 15.75, places=2)
+                self.assertAlmostEqual(an["feedback_audit"]["approve"]["net_pts"], 29.50, places=2)
+                # Time-of-day buckets include net_pts and avg_pts
+                self.assertIn("net_pts", an["time_of_day"][0])
+                self.assertIn("avg_pts", an["time_of_day"][0])
+            finally:
+                cs.ALERTS_CSV_PATH = orig_csv
 
     def test_4_fastapi_endpoints_py_compile_and_js_syntax(self):
         from fastapi.testclient import TestClient
