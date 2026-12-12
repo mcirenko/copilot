@@ -43,6 +43,14 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from intraday_levels import (
+    TP1_TREND_SHORT_SPECS,
+    add_intraday_level_columns,
+    compute_level_distances,
+    extract_levels_from_row,
+    find_blocking_magnets,
+    is_pre_open_scalp,
+)
 from live_1s_engine import Live1sSpecialistEngine
 from live_feature_engine import LiveFeatureEngine
 from news_calendar import NewsCalendarManager
@@ -277,6 +285,12 @@ class AlertTracker:
         if tday and not self.active_trading_day:
             self.active_trading_day = tday
 
+        tp1_px = alert.get("tp1_px")
+        if tp1_px is None and alert.get("spec_key") in TP1_TREND_SHORT_SPECS:
+            stop_dist = max(safe_float(alert.get("stop_atr", 1.0)) * safe_float(alert.get("atr_14", 0.0)), 0.25)
+            entry_v = safe_float(alert.get("entry_px", 0.0))
+            tp1_px = round_tick(entry_v - stop_dist) if alert.get("side") == "SHORT" else round_tick(entry_v + stop_dist)
+
         record = {
             **alert,
             "id": self.next_id,
@@ -285,6 +299,16 @@ class AlertTracker:
             "exit_px": None,
             "exit_time_et": None,
             "net_r": 0.0,
+            "tp1_px": tp1_px,
+            "tp1_hit": False,
+            "tp1_time_et": None,
+            "runner_status": "OPEN" if tp1_px is not None else None,
+            "runner_exit_px": None,
+            "runner_exit_time_et": None,
+            "mgmt_net_r": 0.0,
+            "pre_open_scalp": bool(alert.get("pre_open_scalp", False)),
+            "magnet_warning": alert.get("magnet_warning"),
+            "magnet_text": str(alert.get("magnet_text", "") or ""),
             "feedback": None,
             "early_cut_warn": False,
             "early_cut_px": None,
@@ -358,6 +382,65 @@ class AlertTracker:
             if resolved_now:
                 self._log_resolved(a)
 
+            # Advisory TP1 (+1.0R) 50% scale-out + breakeven runner accounting
+            # (strictly separate from official SL/TP accounting above)
+            tp1_px = a.get("tp1_px")
+            if tp1_px is None:
+                a["mgmt_net_r"] = a["net_r"]
+            else:
+                was_tp1_hit = bool(a.get("tp1_hit"))
+                if not was_tp1_hit:
+                    if sl_hit:
+                        # Conservative tie-break: same-bar SL + TP1/TP resolves as SL HIT
+                        a["runner_status"] = "SL HIT"
+                        a["runner_exit_px"] = a["stop_px"]
+                        a["runner_exit_time_et"] = time_str
+                        a["mgmt_net_r"] = a["net_r"]
+                    elif tp_hit:
+                        a["tp1_hit"] = True
+                        a["tp1_time_et"] = time_str
+                        a["runner_status"] = "TP HIT"
+                        a["runner_exit_px"] = a["tgt_px"]
+                        a["runner_exit_time_et"] = time_str
+                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
+                    else:
+                        tp1_touched = (low_px <= tp1_px) if a["side"] == "SHORT" else (high_px >= tp1_px)
+                        if tp1_touched:
+                            a["tp1_hit"] = True
+                            a["tp1_time_et"] = time_str
+                            if a["bars_elapsed"] >= a["horizon_bars"]:
+                                a["runner_status"] = "TIMEOUT"
+                                a["runner_exit_px"] = round_tick(close_px)
+                                a["runner_exit_time_et"] = time_str
+                            a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+                        else:
+                            if a["bars_elapsed"] >= a["horizon_bars"]:
+                                a["runner_status"] = "TIMEOUT"
+                                a["runner_exit_px"] = round_tick(close_px)
+                                a["runner_exit_time_et"] = time_str
+                            a["mgmt_net_r"] = a["net_r"]
+                elif a.get("runner_status") == "OPEN":
+                    # Runner stop sits at breakeven (entry_px) after prior-bar TP1 touch
+                    be_hit = (high_px >= a["entry_px"]) if a["side"] == "SHORT" else (low_px <= a["entry_px"])
+                    if be_hit:
+                        # Conservative tie-break: BE stop takes priority over final TP on same bar
+                        a["runner_status"] = "BE HIT"
+                        a["runner_exit_px"] = a["entry_px"]
+                        a["runner_exit_time_et"] = time_str
+                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (0.0 - friction_r), 3)
+                    elif tp_hit:
+                        a["runner_status"] = "TP HIT"
+                        a["runner_exit_px"] = a["tgt_px"]
+                        a["runner_exit_time_et"] = time_str
+                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
+                    elif a["bars_elapsed"] >= a["horizon_bars"]:
+                        a["runner_status"] = "TIMEOUT"
+                        a["runner_exit_px"] = round_tick(close_px)
+                        a["runner_exit_time_et"] = time_str
+                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+                    else:
+                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+
             updated.append(dict(a))
         return updated
 
@@ -378,6 +461,17 @@ class AlertTracker:
             a["exit_px"] = round_tick(close_px)
             a["exit_time_et"] = time_str
             a["net_r"] = round(mtm_r - friction_r, 3)
+            if a.get("tp1_px") is None or not a.get("tp1_hit"):
+                a["mgmt_net_r"] = a["net_r"]
+                if a.get("tp1_px") is not None:
+                    a["runner_status"] = "EOD"
+                    a["runner_exit_px"] = a["exit_px"]
+                    a["runner_exit_time_et"] = time_str
+            elif a.get("runner_status") == "OPEN":
+                a["runner_status"] = "EOD"
+                a["runner_exit_px"] = a["exit_px"]
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
             self._log_resolved(a)
             closed.append(dict(a))
         return closed
@@ -392,6 +486,8 @@ class AlertTracker:
             "to": sum(1 for a in actionable if a["status"] in ("TIMEOUT", "EOD")),
             "open": sum(1 for a in actionable if a["status"] == "OPEN"),
             "live_net_r": round(sum(float(a["net_r"]) for a in closed_act), 2),
+            "mgmt_net_r": round(sum(float(a.get("mgmt_net_r", a["net_r"])) for a in closed_act), 2),
+            "tp1_hits": sum(1 for a in actionable if a.get("tp1_hit")),
             "shadow_count": sum(1 for a in self.alerts if str(a.get("tier", "")).upper() == "SHADOW"),
             "total_alerts": len(self.alerts),
         }
@@ -656,6 +752,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         state.news_wire.is_paused() if mode == "LIVE_NT8" else (False, None)
     )
     in_news_blackout = in_news_blackout or in_wire_pause
+    intraday_levels = extract_levels_from_row(row)
+    pre_open_scalp = is_pre_open_scalp(ts_et)
 
     for key, spec in bundle["specialists"].items():
         meta = SPECIALIST_META[key]
@@ -690,9 +788,11 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         if meta["side"] == "LONG":
             stop_px = round_tick(close_px - stop_dist)
             tgt_px = round_tick(close_px + tgt_dist)
+            tp1_px = None
         else:
             stop_px = round_tick(close_px + stop_dist)
             tgt_px = round_tick(close_px - tgt_dist)
+            tp1_px = round_tick(close_px - stop_dist) if key in TP1_TREND_SHORT_SPECS else None
 
         spec_results[key] = {
             "key": key,
@@ -711,6 +811,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             "target_atr": spec["target_atr"],
             "entry_px": round_tick(close_px),
             "stop_px": stop_px,
+            "tp1_px": tp1_px,
             "tgt_px": tgt_px,
         }
 
@@ -721,6 +822,9 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             }
             feat_snap = {k: (v if np.isfinite(v) else None) for k, v in feat_snap.items()}
             veto_match = state.feedback.find_veto_match(key, spec, X_spec)
+            magnet_warning, magnet_text = find_blocking_magnets(
+                meta["side"], round_tick(close_px), tgt_px, atr_14, intraday_levels
+            )
 
             rec = state.tracker.register(
                 {
@@ -736,12 +840,16 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                     "sizing": sizing_mode,
                     "entry_px": round_tick(close_px),
                     "stop_px": stop_px,
+                    "tp1_px": tp1_px,
                     "tgt_px": tgt_px,
                     "stop_atr": spec["stop_atr"],
                     "target_atr": spec["target_atr"],
                     "horizon_bars": int(spec.get("horizon_bars", 15)),
                     "atr_14": round(atr_14, 2),
                     "regime": dominant_regime,
+                    "pre_open_scalp": pre_open_scalp,
+                    "magnet_warning": magnet_warning,
+                    "magnet_text": magnet_text,
                     "rationale": build_alert_rationale(key, spec, row, X_spec),
                     "veto_match": veto_match,
                 },
@@ -771,6 +879,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             "nq_dlt_15s": round(safe_float(row.get("nq_b_dlt_ratio_15s", 0.0)), 3),
             "es_dlt_15m": round(safe_float(row.get("es_m_delta_ratio_15m", 0.0)), 3),
             "idx_align_5m": int(safe_float(row.get("idx_align_5m", 0))),
+            "magnets": compute_level_distances(close_px, atr_14, intraday_levels),
         },
         "regime": {
             "dominant": dominant_regime,
@@ -796,6 +905,7 @@ def ensure_replay_data_loaded() -> list[str]:
     df, _ = add_v3_features(df)
     df = add_fresh_break_triggers(df)
     df, _ = add_mr_features_and_triggers(df)
+    df = add_intraday_level_columns(df)
 
     mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
     df = df[(mod >= 5 * 60 + 55) & (mod <= 16 * 60 + 20)].reset_index(drop=True)

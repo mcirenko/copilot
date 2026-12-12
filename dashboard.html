@@ -55,6 +55,7 @@
     .badge.red { background: rgba(248,81,73,0.2); border-color: var(--red); color: #ffa198; }
     .badge.amber { background: rgba(210,153,34,0.2); border-color: var(--amber); color: #f2cc60; }
     .badge.blue { background: rgba(88,166,255,0.2); border-color: var(--blue); color: #a5d6ff; }
+    .badge.teal { background: rgba(57,211,179,0.18); border-color: #39d3b3; color: #7ce8d2; }
 
     .controls { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     select, button {
@@ -177,6 +178,16 @@
     .regime-bar-item .r-lbl { color: var(--muted); font-weight: 600; white-space: nowrap; font-size: 11.5px; }
     .regime-bar-item .bar-track { flex: 1; height: 10px; background: #21262d; border-radius: 5px; overflow: hidden; }
     .regime-bar-item .bar-val { width: 42px; text-align: right; font-weight: 700; font-size: 12px; }
+    .magnets-strip {
+      display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+      margin-top: 8px; padding-top: 7px; border-top: 1px solid #21262d;
+      font-size: 11px; color: var(--muted);
+    }
+    .magnet-chip {
+      padding: 2px 7px; border-radius: 4px; background: #0d1117;
+      border: 1px solid var(--border); color: var(--text); font-variant-numeric: tabular-nums;
+    }
+    .magnet-chip.near { border-color: rgba(210,153,34,0.65); color: #f2cc60; }
 
     /* Active Alert Log */
     .log-header {
@@ -219,6 +230,14 @@
       background: rgba(248,81,73,0.18); border: 1px solid var(--red); color: #ffa198;
       font-size: 11px; font-weight: 600;
     }
+    .magnet-warn {
+      display: inline-block; margin-top: 5px; margin-right: 6px; padding: 3px 8px; border-radius: 4px;
+      background: rgba(210,153,34,0.18); border: 1px solid var(--amber); color: #f2cc60;
+      font-size: 11px; font-weight: 600;
+    }
+    .tp1-sub { font-size: 10.5px; color: #7ce8d2; margin-top: 2px; font-weight: 600; }
+    .tp1-sub.hit { color: #7ee787; }
+    .mgmt-sub { font-size: 10.5px; margin-top: 2px; }
 
     /* Agent Cards: 3 per row, wrapping */
     .grid-specs {
@@ -241,6 +260,7 @@
       display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
       background: #0d1117; border-radius: 6px; padding: 8px; margin-top: 8px; text-align: center;
     }
+    .levels.cols-4 { grid-template-columns: repeat(4, 1fr); }
     .levels .lbl { font-size: 10px; color: var(--muted); }
     .levels .val { font-size: 13.5px; font-weight: 700; }
 
@@ -348,6 +368,7 @@
             <span class="bar-val" id="valDown">0%</span>
           </div>
         </div>
+        <div id="magnetsStrip" class="magnets-strip" style="display:none;"></div>
       </div>
 
       <div class="card">
@@ -359,6 +380,7 @@
             <span class="badge amber" id="statTo">TO: 0</span>
             <span class="badge blue" id="statOpen">OPEN: 0</span>
             <span class="badge" id="statNetR">Actionable Net R: +0.00R</span>
+            <span class="badge" id="statMgmtNetR" title="Advisory 50% scale at TP1 (+1.0R) + breakeven runner on trend shorts">50%/BE Net R: +0.00R</span>
           </div>
         </div>
         <div class="log-wrap">
@@ -384,6 +406,7 @@
     let muted = false;
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 	const warnedEarlyCut = new Set();
+	const warnedTp1Hit = new Set();
 
     let wireItems = [];
     let wirePauseState = { auto_pause_enabled: true, paused: false, remaining_sec: 0, headline: "" };
@@ -429,6 +452,11 @@
     function playAllClearChime() {
       playToneSeq([[523, 0.09, 0.03], [659, 0.09, 0.03], [784, 0.18, 0]], "triangle", 0.12);
     }
+
+    // 5. Advisory TP1 (+1.0R) touched on trend shorts (50% scale -> move runner to BE)
+    function playTp1Chime() {
+      playToneSeq([[784, 0.08, 0.03], [1047, 0.16, 0]], "triangle", 0.13);
+    }
 	
     function toggleMute() {
       muted = !muted;
@@ -456,7 +484,9 @@
       document.getElementById("alertBody").innerHTML = "";
       alertFeedbackMap.clear();
       editingFeedbackIds.clear();
-      updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0 });
+      warnedEarlyCut.clear();
+      warnedTp1Hit.clear();
+      updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0, mgmt_net_r: 0 });
       await fetch(`/api/replay/start?day=${encodeURIComponent(day)}&speed=${speed}`, { method: "POST" });
     }
 
@@ -471,37 +501,61 @@
     }
 
 	function outcomeBadge(a) {
+      const beSaved = (a.tp1_hit && a.runner_status === "BE HIT")
+        ? ` <span class="badge sm teal" title="50% scaled @ TP1 (${a.tp1_time_et || ''}), runner stopped @ BE">TP1+BE</span>`
+        : "";
       if (a.status === "TP HIT") return `<span class="badge green">TP HIT</span>`;
-      if (a.status === "SL HIT") return `<span class="badge red">SL HIT</span>`;
-      if (a.status === "TIMEOUT" || a.status === "EOD") return `<span class="badge amber">${a.status}</span>`;
+      if (a.status === "SL HIT") return `<span class="badge red">SL HIT</span>${beSaved}`;
+      if (a.status === "TIMEOUT" || a.status === "EOD") return `<span class="badge amber">${a.status}</span>${beSaved}`;
       const cutWarn = a.early_cut_warn
         ? ` <span class="badge amber" title="3m close <= -0.25 ATR (${a.early_cut_px || ''}) — consider early cut">CUT? 3m</span>`
         : "";
-      return `<span class="badge blue">OPEN (${a.bars_elapsed}/${a.horizon_bars}m)</span>${cutWarn}`;
+      const tp1Badge = a.tp1_hit
+        ? (a.runner_status === "BE HIT"
+            ? ` <span class="badge teal" title="TP1 (+1.0R) hit at ${a.tp1_time_et || ''}; runner stopped @ BE (${a.runner_exit_time_et || ''})">TP1 → BE HIT</span>`
+            : ` <span class="badge teal" title="TP1 (+1.0R) hit at ${a.tp1_time_et || ''} — scale 50% &amp; move runner to BE">TP1 HIT → BE</span>`)
+        : "";
+      return `<span class="badge blue">OPEN (${a.bars_elapsed}/${a.horizon_bars}m)</span>${tp1Badge}${cutWarn}`;
     }
 	
     function formatNetR(a) {
       const val = Number(a.net_r || 0);
       const sign = val >= 0 ? "+" : "";
       const txt = `${sign}${val.toFixed(2)}R`;
+      let mainHtml;
       if (a.status === "OPEN") {
-        return `<span style="color:var(--muted);">${txt} (live)</span>`;
+        mainHtml = `<span style="color:var(--muted);">${txt} (live)</span>`;
+      } else {
+        const col = val >= 0 ? "#7ee787" : "#ffa198";
+        mainHtml = `<span style="color:${col}; font-weight:700;">${txt}</span>`;
       }
-      const col = val >= 0 ? "#7ee787" : "#ffa198";
-      return `<span style="color:${col}; font-weight:700;">${txt}</span>`;
+      if (a.tp1_px !== null && a.tp1_px !== undefined) {
+        const mv = Number(a.mgmt_net_r ?? val);
+        const ms = mv >= 0 ? "+" : "";
+        const runnerClosed = a.status !== "OPEN" || (a.runner_status && a.runner_status !== "OPEN");
+        const mCol = !runnerClosed ? "var(--muted)" : (mv >= 0 ? "#7ce8d2" : "#ffa198");
+        mainHtml += `<div class="mgmt-sub" style="color:${mCol};" title="Advisory 50% scale @ TP1 (+1.0R) + breakeven runner">50%/BE: ${ms}${mv.toFixed(2)}R</div>`;
+      }
+      return mainHtml;
     }
 
     function renderAlertRowInner(a) {
+      const scalpBadge = a.pre_open_scalp
+        ? ` <span class="badge sm amber" title="09:15-09:29 ET pre-open scalp window">PRE-OPEN SCALP</span>`
+        : "";
+      const tp1Line = (a.tp1_px !== null && a.tp1_px !== undefined)
+        ? `<div class="tp1-sub ${a.tp1_hit ? 'hit' : ''}" title="TP1 (+1.0R): 50% scale-out &amp; move runner stop to BE">TP1 ${a.tp1_px}${a.tp1_hit ? ' ✓' : ''}</div>`
+        : "";
       return `
         <td>${a.time_et}</td>
         <td><span class="badge ${a.grade === 'A+' ? 'green' : 'blue'}">${a.grade}</span></td>
         <td><span class="badge ${tierClass(a.tier)}">${a.tier}</span></td>
-        <td><b>${a.specialist}</b></td>
+        <td><b>${a.specialist}</b>${scalpBadge}</td>
         <td style="color:${a.side === 'LONG' ? '#7ee787' : '#ffa198'}; font-weight:700;">${a.side}</td>
         <td>${a.pct_rank}%</td>
         <td>${a.entry_px}</td>
         <td style="color:var(--red);">${a.stop_px}</td>
-        <td style="color:var(--green);">${a.tgt_px}</td>
+        <td style="color:var(--green);">${a.tgt_px}${tp1Line}</td>
         <td>${outcomeBadge(a)}</td>
         <td>${a.exit_px !== null ? a.exit_px : "--"}</td>
         <td>${a.exit_time_et !== null ? a.exit_time_et : "--"}</td>
@@ -618,9 +672,18 @@
         .map(c => `<span class="chip neg">- ${c.label}: <b>${c.val}</b></span>`)
         .join("");
 
-      const vm = a.veto_match
-        ? `<div class="veto-warn">⚠ ${vm.similarity}% MATCH TO PAST VETO [${vm.tag}] (${vm.ref_time}, ${vm.ref_outcome}): "${vm.note || 'No note'}"</div>`
+      const m = a.veto_match;
+      const vm = m
+        ? `<div class="veto-warn">⚠ ${m.similarity}% MATCH TO PAST VETO [${escapeHtml(m.tag)}] (${escapeHtml(m.ref_time)}, ${escapeHtml(m.ref_outcome)}): "${escapeHtml(m.note || 'No note')}"</div>`
         : "";
+
+      let magHtml = "";
+      if (a.magnet_text) {
+        const allList = (a.magnet_warning && Array.isArray(a.magnet_warning.all))
+          ? a.magnet_warning.all.map(x => `${x.label} ${Number(x.price).toFixed(2)} (${x.dist_pts} pts / ${x.dist_atr} ATR)`).join(" | ")
+          : a.magnet_text;
+        magHtml = `<div class="magnet-warn" title="Blocking intraday magnets between Entry and TP: ${escapeHtml(allList)}">⚠ ${escapeHtml(a.magnet_text)}</div>`;
+      }
 
       if (a.feedback) {
         alertFeedbackMap.set(a.id, a.feedback);
@@ -638,7 +701,7 @@
             ${posChips}
             ${negChips}
           </div>
-          ${vm}
+          ${magHtml}${vm}
           ${fbHtml}
         </td>`;
     }
@@ -705,6 +768,10 @@
           warnedEarlyCut.add(a.id);
           playToneSeq([[330, 0.16, 0]], "triangle", 0.14);
         }
+        if (a.tp1_hit && !warnedTp1Hit.has(a.id)) {
+          warnedTp1Hit.add(a.id);
+          if (a.tier !== "SHADOW") playTp1Chime();
+        }
         const tr = document.getElementById(`alert-row-${a.id}`);
         if (tr) tr.innerHTML = renderAlertRowInner(a);
       });
@@ -721,6 +788,30 @@
       const rEl = document.getElementById("statNetR");
       rEl.textContent = `Actionable Net R: ${sign}${rVal.toFixed(2)}R`;
       rEl.className = "badge " + (rVal > 0 ? "green" : (rVal < 0 ? "red" : ""));
+
+      const mEl = document.getElementById("statMgmtNetR");
+      if (mEl) {
+        const mVal = Number(st.mgmt_net_r ?? rVal);
+        const mSign = mVal >= 0 ? "+" : "";
+        mEl.textContent = `50%/BE Net R: ${mSign}${mVal.toFixed(2)}R`;
+        mEl.className = "badge " + (mVal > 0 ? "teal" : (mVal < 0 ? "red" : ""));
+      }
+    }
+
+    function renderMagnetsStrip(magnets) {
+      const strip = document.getElementById("magnetsStrip");
+      if (!strip) return;
+      if (!Array.isArray(magnets) || magnets.length === 0) {
+        strip.style.display = "none";
+        return;
+      }
+      strip.style.display = "flex";
+      const chips = magnets.slice(0, 6).map(m => {
+        const sign = m.dist_atr >= 0 ? "+" : "";
+        const nearCls = Math.abs(m.dist_atr) <= 1.0 ? "near" : "";
+        return `<span class="magnet-chip ${nearCls}" title="${escapeHtml(m.label)} @ ${Number(m.price).toFixed(2)} (${sign}${m.dist_pts} pts)">${escapeHtml(m.label)} <b>${Number(m.price).toFixed(2)}</b> (${sign}${Number(m.dist_atr).toFixed(1)} ATR)</span>`;
+      }).join("");
+      strip.innerHTML = `<span style="font-weight:700; text-transform:uppercase; font-size:10.5px;">Nearest Magnets:</span> ${chips}`;
     }
 
     function renderSpecialists(specs) {
@@ -755,9 +846,10 @@
             <div style="font-size:11px; color:var(--muted);">
               Score: <b>${s.raw_score}</b> | Alert &gt;= ${s.thr_alert} | A+ &gt;= ${s.thr_a_plus}
             </div>
-            <div class="levels">
+            <div class="levels ${s.tp1_px != null ? 'cols-4' : ''}">
               <div><div class="lbl">ENTRY</div><div class="val">${s.entry_px}</div></div>
               <div><div class="lbl">STOP (${s.stop_atr} ATR)</div><div class="val" style="color:var(--red);">${s.stop_px}</div></div>
+              ${s.tp1_px != null ? `<div><div class="lbl">TP1 (+1.0R)</div><div class="val" style="color:#7ce8d2;">${s.tp1_px}</div></div>` : ""}
               <div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>
             </div>
           </div>`;
@@ -979,7 +1071,13 @@
           document.getElementById("alertBody").innerHTML = "";
           alertFeedbackMap.clear();
           editingFeedbackIds.clear();
+          warnedEarlyCut.clear();
+          warnedTp1Hit.clear();
           if (msg.alerts && msg.alerts.length > 0) {
+            msg.alerts.forEach(a => {
+              if (a.early_cut_warn) warnedEarlyCut.add(a.id);
+              if (a.tp1_hit) warnedTp1Hit.add(a.id);
+            });
             const wasMuted = muted;
             muted = true; // don't replay chimes for historical alerts
             appendAlerts(msg.alerts);
@@ -1025,6 +1123,7 @@
           document.getElementById("barDown").style.width = msg.regime.p_trend_down + "%";
           document.getElementById("valDown").textContent = msg.regime.p_trend_down + "%";
 
+          renderMagnetsStrip(msg.market.magnets);
           renderSpecialists(msg.specialists);
           if (msg.alert_updates && msg.alert_updates.length > 0) applyAlertUpdates(msg.alert_updates);
           if (msg.alerts && msg.alerts.length > 0) appendAlerts(msg.alerts);

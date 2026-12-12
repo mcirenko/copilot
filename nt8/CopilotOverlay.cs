@@ -1,6 +1,6 @@
 /*
- * CopilotOverlay.cs — NinjaTrader 8 Live Alert Chart Overlay (Phase 6.1)
- * ======================================================================
+ * CopilotOverlay.cs — NinjaTrader 8 Live Alert Chart Overlay (Phase 6.2 — Pillar 1)
+ * =================================================================================
  *
  * Fixes & Improvements:
  * * Handles Python's spaced JSON (`"type": "status"`) so Replay start/stop
@@ -8,8 +8,10 @@
  *   drawings.
  * * Supports `session_sync` on `/ws/ui` connect so reloading or switching a
  *   chart immediately re-draws all currently OPEN alerts.
- * * Adds advisory `CUT? 3m` tag to the top-right banner when `early_cut_warn`
- *   triggers on `Short Fresh Break`.
+ * * Plots `TP1 (+1.0R)` dashed horizontal line on trend shorts (`short_ema9_pb_1s`,
+ *   `short_fb_stop1.0`) and updates to `[TP1 HIT -> BE]` on touch.
+ * * Displays amber `MAGNET @ ...` warning and `[PRE-OPEN SCALP]` tags in the
+ *   top-right active alert banner alongside advisory `[CUT? 3m]`.
  * * Logs every drawn, skipped (SHADOW / A+ filter), or resolved alert to the
  *   NinjaScript Output window for instant verification across all specialists.
  */
@@ -49,10 +51,15 @@ namespace NinjaTrader.NinjaScript.Indicators
             public string TimeEt;
             public double EntryPx;
             public double StopPx;
+            public double Tp1Px;
             public double TgtPx;
             public double PctRank;
             public double NetR;
             public bool EarlyCutWarn;
+            public bool Tp1Hit;
+            public string RunnerStatus;
+            public bool PreOpenScalp;
+            public string MagnetText;
         }
 
         private bool _isNqChart;
@@ -266,9 +273,13 @@ namespace NinjaTrader.NinjaScript.Indicators
 
                     if (isNew)
                     {
+                        string tp1Log = !double.IsNaN(a.Tp1Px)
+                            ? string.Format(CultureInfo.InvariantCulture, " TP1 {0:0.00}", a.Tp1Px)
+                            : "";
+                        string magLog = !string.IsNullOrEmpty(a.MagnetText) ? (" | " + a.MagnetText) : "";
                         Print(string.Format(CultureInfo.InvariantCulture,
-                            "CopilotOverlay: Drawing #{0} {1} [{2}/{3}] {4} @ {5:0.00} SL {6:0.00} TP {7:0.00}",
-                            a.Id, a.Specialist, a.Tier, a.Grade, a.Side, a.EntryPx, a.StopPx, a.TgtPx));
+                            "CopilotOverlay: Drawing #{0} {1} [{2}/{3}] {4} @ {5:0.00} SL {6:0.00}{7} TP {8:0.00}{9}",
+                            a.Id, a.Specialist, a.Tier, a.Grade, a.Side, a.EntryPx, a.StopPx, tp1Log, a.TgtPx, magLog));
                     }
                 }
             }
@@ -311,9 +322,14 @@ namespace NinjaTrader.NinjaScript.Indicators
             {
                 string prefix = "CopilotOvl_" + a.Id + "_";
                 bool isLong = a.Side == "LONG";
+                string scalpTag = a.PreOpenScalp ? " [PRE-OPEN SCALP]" : "";
+                string tp1Tag = a.Tp1Hit
+                    ? (a.RunnerStatus == "BE HIT" ? " [TP1 -> BE HIT]" : " [TP1 HIT -> BE]")
+                    : "";
                 string cutTag = a.EarlyCutWarn ? " [CUT? 3m]" : "";
+                string flagsTag = scalpTag + tp1Tag + cutTag;
                 string shortTitle = string.Format(CultureInfo.InvariantCulture,
-                    "#{0} {1} [{2}] {3:0.0}%{4}", a.Id, a.Specialist, a.Grade, a.PctRank, cutTag);
+                    "#{0} {1} [{2}] {3:0.0}%{4}", a.Id, a.Specialist, a.Grade, a.PctRank, flagsTag);
 
                 double riskPts = Math.Abs(a.EntryPx - a.StopPx);
                 double rewPts = Math.Abs(a.TgtPx - a.EntryPx);
@@ -325,7 +341,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 
                 string tEntLbl = prefix + "ENT_L";
                 Draw.Text(this, tEntLbl, false,
-                    string.Format(CultureInfo.InvariantCulture, "  #{0} {1} {2:0.00} ({3}){4}", a.Id, a.Side, a.EntryPx, a.Grade, cutTag),
+                    string.Format(CultureInfo.InvariantCulture, "  #{0} {1} {2:0.00} ({3}){4}", a.Id, a.Side, a.EntryPx, a.Grade, flagsTag),
                     0, a.EntryPx, isLong ? 12 : -12, Brushes.DodgerBlue, labelFont,
                     TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
                 _drawnTags.Add(tEntLbl);
@@ -342,6 +358,27 @@ namespace NinjaTrader.NinjaScript.Indicators
                     TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
                 _drawnTags.Add(tSlLbl);
 
+                // Optional TP1 (+1.0R) scale-out line on trend shorts (MediumAquamarine dashed)
+                string tp1Banner = "";
+                if (!double.IsNaN(a.Tp1Px))
+                {
+                    Brush tp1Brush = a.Tp1Hit ? Brushes.LimeGreen : Brushes.MediumAquamarine;
+                    string tTp1 = prefix + "TP1";
+                    Draw.HorizontalLine(this, tTp1, false, a.Tp1Px, tp1Brush, DashStyleHelper.Dash, 2);
+                    _drawnTags.Add(tTp1);
+
+                    string tTp1Lbl = prefix + "TP1_L";
+                    string tp1LblTxt = a.Tp1Hit
+                        ? string.Format(CultureInfo.InvariantCulture, "  TP1 {0:0.00} [HIT -> BE]", a.Tp1Px)
+                        : string.Format(CultureInfo.InvariantCulture, "  TP1 {0:0.00} (+1.0R · 50% -> BE)", a.Tp1Px);
+                    Draw.Text(this, tTp1Lbl, false, tp1LblTxt,
+                        0, a.Tp1Px, isLong ? 12 : -12, tp1Brush, labelFont,
+                        TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
+                    _drawnTags.Add(tTp1Lbl);
+
+                    tp1Banner = string.Format(CultureInfo.InvariantCulture, " | TP1 {0:0.00}", a.Tp1Px);
+                }
+
                 // Take-Profit line (LimeGreen solid)
                 string tTp = prefix + "TP";
                 Draw.HorizontalLine(this, tTp, false, a.TgtPx, Brushes.LimeGreen, DashStyleHelper.Solid, 2);
@@ -355,8 +392,12 @@ namespace NinjaTrader.NinjaScript.Indicators
                 _drawnTags.Add(tTpLbl);
 
                 bannerLines.Add(string.Format(CultureInfo.InvariantCulture,
-                    "{0} | {1} @ {2:0.00} | SL {3:0.00} | TP {4:0.00} | {5:+0.00;-0.00;0.00}R",
-                    shortTitle, a.Side, a.EntryPx, a.StopPx, a.TgtPx, a.NetR));
+                    "{0} | {1} @ {2:0.00} | SL {3:0.00}{4} | TP {5:0.00} | {6:+0.00;-0.00;0.00}R",
+                    shortTitle, a.Side, a.EntryPx, a.StopPx, tp1Banner, a.TgtPx, a.NetR));
+                if (!string.IsNullOrEmpty(a.MagnetText))
+                {
+                    bannerLines.Add("   ! " + a.MagnetText);
+                }
             }
 
             if (ShowBanner && bannerLines.Count > 0)
@@ -439,17 +480,29 @@ namespace NinjaTrader.NinjaScript.Indicators
                 TimeEt = ExtractString(objJson, "time_et", ""),
                 EntryPx = entry,
                 StopPx = stop,
+                Tp1Px = ExtractDouble(objJson, "tp1_px", double.NaN),
                 TgtPx = tgt,
                 PctRank = ExtractDouble(objJson, "pct_rank", 0.0),
                 NetR = ExtractDouble(objJson, "net_r", 0.0),
                 EarlyCutWarn = ExtractBool(objJson, "early_cut_warn", false),
+                Tp1Hit = ExtractBool(objJson, "tp1_hit", false),
+                RunnerStatus = ExtractString(objJson, "runner_status", ""),
+                PreOpenScalp = ExtractBool(objJson, "pre_open_scalp", false),
+                MagnetText = ExtractString(objJson, "magnet_text", ""),
             };
         }
 
         private static string ExtractString(string json, string key, string fallback)
         {
             var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*\"([^\"]*)\"");
-            return m.Success ? m.Groups[1].Value : fallback;
+            if (!m.Success) return fallback;
+            string raw = m.Groups[1].Value;
+            if (raw.IndexOf("\\u", StringComparison.Ordinal) >= 0)
+            {
+                raw = Regex.Replace(raw, @"\\u([0-9a-fA-F]{4})",
+                    u => ((char)Convert.ToInt32(u.Groups[1].Value, 16)).ToString());
+            }
+            return raw;
         }
 
         private static double ExtractDouble(string json, string key, double fallback)

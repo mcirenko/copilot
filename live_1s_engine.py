@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from intraday_levels import extract_levels_from_row, find_blocking_magnets, is_pre_open_scalp
+
 
 def _round_tick(price: float, tick: float = 0.25) -> float:
     return round(round(price / tick) * tick, 2)
@@ -219,6 +221,7 @@ class Live1sSpecialistEngine:
             "ym_m_delta_ratio_5m": _safe_float(row.get("ym_m_delta_ratio_5m", np.nan), np.nan),
             "room_to_support_atr": room_to_support,
             "ema9_touch_cnt_15m": ema9_touch_cnt_15m,
+            "levels": extract_levels_from_row(row),
         }
 
     def _build_rationale(self, feat_row: dict[str, float], X_spec: pd.DataFrame) -> dict[str, Any]:
@@ -271,6 +274,7 @@ class Live1sSpecialistEngine:
             "target_atr": tgt_atr,
             "entry_px": _round_tick(close_px),
             "stop_px": _round_tick(close_px + stop_atr * atr),
+            "tp1_px": _round_tick(close_px - stop_atr * atr),
             "tgt_px": _round_tick(close_px - tgt_atr * atr),
         }
 
@@ -377,8 +381,13 @@ class Live1sSpecialistEngine:
         tgt_atr = float(self.spec["target_atr"])
         entry_px = _round_tick(c)
         stop_px = _round_tick(c + stop_atr * atr)
+        tp1_px = _round_tick(c - stop_atr * atr)
         tgt_px = _round_tick(c - tgt_atr * atr)
         sizing = "MINIS (NQ)" if atr < self.mini_atr_cutoff else "MICROS (MNQ)"
+        pre_open_scalp = is_pre_open_scalp(ts_et)
+        magnet_warning, magnet_text = find_blocking_magnets(
+            "SHORT", entry_px, tgt_px, atr, self.ctx.get("levels")
+        )
 
         veto_match = feedback.find_veto_match(self.spec["key"], self.spec, X_spec)
         snap = {k: (v if isinstance(v, (int, float)) and np.isfinite(v) else None) for k, v in feat_dict.items()}
@@ -397,12 +406,16 @@ class Live1sSpecialistEngine:
                 "sizing": sizing,
                 "entry_px": entry_px,
                 "stop_px": stop_px,
+                "tp1_px": tp1_px,
                 "tgt_px": tgt_px,
                 "stop_atr": stop_atr,
                 "target_atr": tgt_atr,
                 "horizon_bars": int(self.spec.get("horizon_bars", 20)),
                 "atr_14": round(atr, 2),
                 "regime": dominant_regime,
+                "pre_open_scalp": pre_open_scalp,
+                "magnet_warning": magnet_warning,
+                "magnet_text": magnet_text,
                 "rationale": self._build_rationale(feat_dict, X_spec),
                 "veto_match": veto_match,
             },
@@ -426,6 +439,7 @@ class Live1sSpecialistEngine:
             "target_atr": tgt_atr,
             "entry_px": entry_px,
             "stop_px": stop_px,
+            "tp1_px": tp1_px,
             "tgt_px": tgt_px,
         }
         return rec, spec_status

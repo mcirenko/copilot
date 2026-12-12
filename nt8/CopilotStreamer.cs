@@ -86,8 +86,8 @@ namespace NinjaTrader.NinjaScript.Indicators
         public string ServerUrl { get; set; }
 
         [NinjaScriptProperty]
-        [Range(60, 2000)]
-        [Display(Name = "Warmup Bars (1m)", Description = "Historical 1m bars to prime VWAP & EMAs", Order = 4, GroupName = "Copilot")]
+        [Range(60, 4000)]
+        [Display(Name = "Warmup Bars (1m)", Description = "Historical 1m bars to prime VWAP, EMAs & ETH PDH/PDL (2880 = ~2 sessions)", Order = 4, GroupName = "Copilot")]
         public int WarmupBars { get; set; }
 
         protected override void OnStateChange()
@@ -104,7 +104,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 EsSymbol = "ES 12-26";
                 YmSymbol = "YM 12-26";
                 ServerUrl = "ws://127.0.0.1:8000/ws/nt8";
-                WarmupBars = 1440;
+                WarmupBars = 2880;
             }
             else if (State == State.Configure)
             {

@@ -25,11 +25,12 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from intraday_levels import add_intraday_level_columns
 from train_regime_v2 import engineer_features
 from validate_fresh_breaks import add_fresh_break_triggers
 from optimize_mean_reversion import add_mr_features_and_triggers
 
-MAX_BARS_PER_SYMBOL = 1500  # Covers a full 23h Globex + RTH session with margin
+MAX_BARS_PER_SYMBOL = 3000  # Covers 2+ full 23h Globex + RTH sessions (ensures complete ETH PDH/PDL)
 
 MICRO_BASE_COLS = [
     "vol_1m", "delta_1m", "delta_ratio_1m", "ntr_1m", "avg_sz_1m",
@@ -99,6 +100,9 @@ def _compute_symbol_base_indicators(df: pd.DataFrame, is_nq: bool) -> pd.DataFra
         df["vwap_std"] = vwap_std
         df["vwap_up1"] = vwap + vwap_std
         df["vwap_dn1"] = vwap - vwap_std
+        df["vwap_up2"] = vwap + 2.0 * vwap_std
+        df["vwap_dn2"] = vwap - 2.0 * vwap_std
+        df = add_intraday_level_columns(df)
 
     return df
 
