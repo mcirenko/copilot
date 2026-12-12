@@ -857,9 +857,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             )
             new_alerts.append(rec)
 
-    s1_status = state.engine_1s.get_status_dict(close_px, atr_fallback=atr_14)
-    if s1_status is not None:
-        spec_results[s1_status["key"]] = s1_status
+    spec_results.update(state.engine_1s.get_status_dicts(close_px, atr_fallback=atr_14))
 
     return {
         "type": "bar_update",
@@ -1196,19 +1194,22 @@ async def websocket_nt8(ws: WebSocket):
                     asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
 
             elif mtype == "live_1s_bar":
-                rec, spec_st = None, None
+                fired_1s = []
                 in_wire_pause, _ = state.news_wire.is_paused()
                 if not in_wire_pause:
                     dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
-                    rec, spec_st = state.engine_1s.on_1s_bar(
+                    fired_1s = state.engine_1s.on_1s_bar(
                         msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
                     )
 
-                if rec is not None and state.last_live_payload is not None:
+                if fired_1s and state.last_live_payload is not None:
                     p1s = dict(state.last_live_payload)
-                    p1s["market"] = {**p1s["market"], "close": rec["entry_px"]}
-                    p1s["specialists"] = {**p1s["specialists"], spec_st["key"]: spec_st}
-                    p1s["alerts"] = [rec]
+                    p1s["market"] = {**p1s["market"], "close": fired_1s[-1][0]["entry_px"]}
+                    updated_specs = dict(p1s["specialists"])
+                    for _, spec_st in fired_1s:
+                        updated_specs[spec_st["key"]] = spec_st
+                    p1s["specialists"] = updated_specs
+                    p1s["alerts"] = [rec for rec, _ in fired_1s]
                     p1s["alert_updates"] = []
                     p1s["session_stats"] = state.tracker.get_session_stats()
                     await state.broadcast(p1s)
