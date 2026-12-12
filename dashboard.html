@@ -203,9 +203,17 @@
       background: #161b22; color: var(--text); border: 1px solid var(--border);
       border-radius: 4px; padding: 3px 7px; font-size: 11px;
     }
+    .fb-bar input.fb-note-input { flex: 1 1 240px; min-width: 200px; max-width: 460px; }
     .fb-bar button { padding: 3px 8px; font-size: 11px; }
     .fb-btn-veto { border-color: var(--red); color: #ffa198; }
+    .fb-btn-veto.active { background: rgba(248,81,73,0.28); font-weight: 700; }
     .fb-btn-ok { border-color: var(--green); color: #7ee787; }
+    .fb-btn-ok.active { background: rgba(46,160,67,0.28); font-weight: 700; }
+    .fb-btn-edit { border-color: var(--border); color: var(--muted); }
+    .fb-btn-edit:hover { border-color: var(--blue); color: var(--text); }
+    .fb-btn-cancel { border-color: var(--border); color: var(--muted); }
+    .fb-note-text { color: var(--text); word-break: break-word; }
+    .fb-err { color: #ffa198; font-size: 11px; }
     .veto-warn {
       display: inline-block; margin-top: 5px; padding: 3px 8px; border-radius: 4px;
       background: rgba(248,81,73,0.18); border: 1px solid var(--red); color: #ffa198;
@@ -375,6 +383,7 @@
   <script>
     let muted = false;
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+	const warnedEarlyCut = new Set();
 
     let wireItems = [];
     let wirePauseState = { auto_pause_enabled: true, paused: false, remaining_sec: 0, headline: "" };
@@ -445,6 +454,8 @@
       if (!day) { alert("Click 'Load Replay Days' and select a day first."); return; }
       const speed = document.getElementById("speedSelect").value;
       document.getElementById("alertBody").innerHTML = "";
+      alertFeedbackMap.clear();
+      editingFeedbackIds.clear();
       updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0 });
       await fetch(`/api/replay/start?day=${encodeURIComponent(day)}&speed=${speed}`, { method: "POST" });
     }
@@ -459,13 +470,16 @@
       return "red";
     }
 
-    function outcomeBadge(a) {
+	function outcomeBadge(a) {
       if (a.status === "TP HIT") return `<span class="badge green">TP HIT</span>`;
       if (a.status === "SL HIT") return `<span class="badge red">SL HIT</span>`;
       if (a.status === "TIMEOUT" || a.status === "EOD") return `<span class="badge amber">${a.status}</span>`;
-      return `<span class="badge blue">OPEN (${a.bars_elapsed}/${a.horizon_bars}m)</span>`;
+      const cutWarn = a.early_cut_warn
+        ? ` <span class="badge amber" title="3m close <= -0.25 ATR (${a.early_cut_px || ''}) — consider early cut">CUT? 3m</span>`
+        : "";
+      return `<span class="badge blue">OPEN (${a.bars_elapsed}/${a.horizon_bars}m)</span>${cutWarn}`;
     }
-
+	
     function formatNetR(a) {
       const val = Number(a.net_r || 0);
       const sign = val >= 0 ? "+" : "";
@@ -494,6 +508,106 @@
         <td>${formatNetR(a)}</td>`;
     }
 
+    const FEEDBACK_TAGS = [
+      "Bear EMA Stack",
+      "Bull EMA Stack",
+      "Fake-Out",
+      "No ES/YM Confirm",
+      "Clean Confluence",
+      "Other",
+    ];
+    const alertFeedbackMap = new Map();
+    const editingFeedbackIds = new Set();
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function renderFeedbackSavedInner(alertId, fb) {
+      const badgeCls = fb.vote === "VETO" ? "red" : "green";
+      const noteHtml = fb.note
+        ? `<span class="fb-note-text">${escapeHtml(fb.note)}</span>`
+        : "";
+      return `
+        <span class="badge ${badgeCls}">SAVED: ${escapeHtml(fb.vote)} (${escapeHtml(fb.tag)})</span>
+        ${noteHtml}
+        <button class="fb-btn-edit" onclick="editFeedback(${alertId})" title="Edit vote, reason, or comment">Edit</button>`;
+    }
+
+    function renderFeedbackFormInner(alertId, existingFb = null) {
+      const selectedTag = existingFb ? (existingFb.tag || "") : "";
+      const tags = [...FEEDBACK_TAGS];
+      if (selectedTag && !tags.includes(selectedTag)) tags.push(selectedTag);
+
+      const placeholderOpt = existingFb
+        ? ""
+        : `<option value="" selected disabled>-- Select reason --</option>`;
+      const tagOpts = tags
+        .map(t => `<option value="${escapeHtml(t)}" ${t === selectedTag ? "selected" : ""}>${escapeHtml(t)}</option>`)
+        .join("");
+
+      const noteVal = escapeHtml(existingFb ? (existingFb.note || "") : "");
+      const actionsHtml = existingFb
+        ? `
+          <button class="fb-btn-veto ${existingFb.vote === 'VETO' ? 'active' : ''}" onclick="sendFeedback(${alertId}, 'VETO')">${existingFb.vote === 'VETO' ? '✓ Save Veto' : 'Switch to Veto'}</button>
+          <button class="fb-btn-ok ${existingFb.vote === 'APPROVE' ? 'active' : ''}" onclick="sendFeedback(${alertId}, 'APPROVE')">${existingFb.vote === 'APPROVE' ? '✓ Save Approve' : 'Switch to Approve'}</button>
+          <button class="fb-btn-cancel" onclick="cancelEditFeedback(${alertId})">Cancel</button>`
+        : `
+          <button class="fb-btn-veto" onclick="sendFeedback(${alertId}, 'VETO')">Veto</button>
+          <button class="fb-btn-ok" onclick="sendFeedback(${alertId}, 'APPROVE')">Approve</button>`;
+
+      return `
+        <select id="fb-tag-${alertId}" onchange="this.style.borderColor=''">
+          ${placeholderOpt}
+          ${tagOpts}
+        </select>
+        <input id="fb-note-${alertId}" class="fb-note-input" type="text" placeholder="Why pass or take?" value="${noteVal}" onkeydown="handleFeedbackKeydown(event, ${alertId})" />
+        ${actionsHtml}
+        <span class="fb-err" id="fb-err-${alertId}"></span>`;
+    }
+
+    function editFeedback(alertId) {
+      const fb = alertFeedbackMap.get(alertId);
+      const box = document.getElementById(`fb-box-${alertId}`);
+      if (!fb || !box) return;
+      editingFeedbackIds.add(alertId);
+      box.innerHTML = renderFeedbackFormInner(alertId, fb);
+      const noteEl = document.getElementById(`fb-note-${alertId}`);
+      if (noteEl) {
+        noteEl.focus();
+        const len = noteEl.value.length;
+        noteEl.setSelectionRange(len, len);
+      }
+    }
+
+    function cancelEditFeedback(alertId) {
+      const fb = alertFeedbackMap.get(alertId);
+      const box = document.getElementById(`fb-box-${alertId}`);
+      editingFeedbackIds.delete(alertId);
+      if (fb && box) {
+        box.innerHTML = renderFeedbackSavedInner(alertId, fb);
+      }
+    }
+
+    function handleFeedbackKeydown(ev, alertId) {
+      if (!editingFeedbackIds.has(alertId)) return;
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        cancelEditFeedback(alertId);
+      } else if (ev.key === "Enter") {
+        const fb = alertFeedbackMap.get(alertId);
+        if (fb && fb.vote) {
+          ev.preventDefault();
+          sendFeedback(alertId, fb.vote);
+        }
+      }
+    }
+
     function renderRationaleInner(a) {
       const r = a.rationale || {};
       const sideBorder = a.side === "LONG" ? "var(--green)" : "var(--red)";
@@ -508,21 +622,14 @@
         ? `<div class="veto-warn">⚠ ${vm.similarity}% MATCH TO PAST VETO [${vm.tag}] (${vm.ref_time}, ${vm.ref_outcome}): "${vm.note || 'No note'}"</div>`
         : "";
 
-      const fbHtml = a.feedback
-        ? `<div class="fb-bar"><span class="badge ${a.feedback.vote === 'VETO' ? 'red' : 'green'}">SAVED: ${a.feedback.vote} (${a.feedback.tag})</span> <span>${a.feedback.note}</span></div>`
-        : `<div class="fb-bar" id="fb-box-${a.id}">
-            <select id="fb-tag-${a.id}">
-              <option value="Bear EMA Stack">Bear EMA Stack</option>
-              <option value="Bull EMA Stack">Bull EMA Stack</option>
-              <option value="Fake-Out">Fake-Out</option>
-              <option value="No ES/YM Confirm">No ES/YM Confirm</option>
-              <option value="Clean Confluence">Clean Confluence</option>
-              <option value="Other">Other</option>
-            </select>
-            <input id="fb-note-${a.id}" type="text" placeholder="Why pass or take?" style="width:220px;" />
-            <button class="fb-btn-veto" onclick="sendFeedback(${a.id}, 'VETO')">Veto</button>
-            <button class="fb-btn-ok" onclick="sendFeedback(${a.id}, 'APPROVE')">Approve</button>
-          </div>`;
+      if (a.feedback) {
+        alertFeedbackMap.set(a.id, a.feedback);
+      }
+      const fbHtml = `<div class="fb-bar" id="fb-box-${a.id}">${
+        a.feedback
+          ? renderFeedbackSavedInner(a.id, a.feedback)
+          : renderFeedbackFormInner(a.id, null)
+      }</div>`;
 
       return `
         <td colspan="13" style="border-left: 3px solid ${sideBorder};">
@@ -537,18 +644,40 @@
     }
 
     async function sendFeedback(alertId, vote) {
-      const tag = document.getElementById(`fb-tag-${alertId}`).value;
-      const note = document.getElementById(`fb-note-${alertId}`).value;
-      const res = await fetch(`/api/alert/${alertId}/feedback`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ vote, tag, note }),
-      });
-      if (res.ok) {
-        const box = document.getElementById(`fb-box-${alertId}`);
-        if (box) {
-          box.innerHTML = `<span class="badge ${vote === 'VETO' ? 'red' : 'green'}">SAVED: ${vote} (${tag})</span> <span>${note}</span>`;
+      const tagEl = document.getElementById(`fb-tag-${alertId}`);
+      const errEl = document.getElementById(`fb-err-${alertId}`);
+      if (errEl) errEl.textContent = "";
+      const tag = tagEl ? tagEl.value : "";
+      if (!tag) {
+        if (tagEl) {
+          tagEl.style.borderColor = "var(--red)";
+          tagEl.focus();
         }
+        return;
+      }
+      const noteEl = document.getElementById(`fb-note-${alertId}`);
+      const note = noteEl ? noteEl.value : "";
+      try {
+        const res = await fetch(`/api/alert/${alertId}/feedback`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ vote, tag, note }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const savedFb = data.feedback || { vote, tag, note: note.trim() };
+          alertFeedbackMap.set(alertId, savedFb);
+          editingFeedbackIds.delete(alertId);
+          const box = document.getElementById(`fb-box-${alertId}`);
+          if (box) {
+            box.innerHTML = renderFeedbackSavedInner(alertId, savedFb);
+          }
+        } else {
+          const errData = await res.json().catch(() => ({}));
+          if (errEl) errEl.textContent = errData.error || `Save failed (${res.status})`;
+        }
+      } catch (e) {
+        if (errEl) errEl.textContent = "Network error while saving";
       }
     }
 
@@ -572,6 +701,10 @@
 
     function applyAlertUpdates(updates) {
       updates.forEach(a => {
+        if (a.early_cut_warn && a.status === "OPEN" && !warnedEarlyCut.has(a.id)) {
+          warnedEarlyCut.add(a.id);
+          playToneSeq([[330, 0.16, 0]], "triangle", 0.14);
+        }
         const tr = document.getElementById(`alert-row-${a.id}`);
         if (tr) tr.innerHTML = renderAlertRowInner(a);
       });
@@ -840,6 +973,29 @@
         const msg = JSON.parse(ev.data);
         if (msg.type === "status") {
           document.getElementById("statusLine").textContent = msg.message;
+          return;
+        }
+		if (msg.type === "session_sync") {
+          document.getElementById("alertBody").innerHTML = "";
+          alertFeedbackMap.clear();
+          editingFeedbackIds.clear();
+          if (msg.alerts && msg.alerts.length > 0) {
+            const wasMuted = muted;
+            muted = true; // don't replay chimes for historical alerts
+            appendAlerts(msg.alerts);
+            muted = wasMuted;
+          }
+          if (msg.session_stats) updateSessionStats(msg.session_stats);
+          return;
+        }
+        if (msg.type === "alert_feedback_updated") {
+          if (msg.alert_id != null && msg.feedback) {
+            alertFeedbackMap.set(msg.alert_id, msg.feedback);
+            if (!editingFeedbackIds.has(msg.alert_id)) {
+              const box = document.getElementById(`fb-box-${msg.alert_id}`);
+              if (box) box.innerHTML = renderFeedbackSavedInner(msg.alert_id, msg.feedback);
+            }
+          }
           return;
         }
         if (msg.type === "alert_updates_only") {

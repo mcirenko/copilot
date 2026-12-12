@@ -13,43 +13,46 @@ Design Decisions & Changes from Previous Version:
       3. If neither is touched within `horizon_bars` (15m) -> `TIMEOUT`
          (mark-to-market exit at bar close minus 2-tick slippage).
       4. If replay ends while an alert is still open -> `EOD` mark-to-market.
-  - Streams live `bars_elapsed` and floating `unrealized_r` while `OPEN` so
-    rows update in place in the browser without duplicating entries.
-* Session Performance Rollup (`session_stats`):
-  - Computes running `TP`, `SL`, `TIMEOUT`, `OPEN` counts and cumulative
-    realized `Net R` for actionable (`LIVE` + `CONDITIONAL`) alerts vs. all   
-    alerts (including `SHADOW`).
-* Preserved Core Architecture:
-  - Single-process FastAPI + Uvicorn on Port 8000 (`GET /`, `WS /ws/ui`,
-    `WS /ws/nt8`), zero-skew Parquet Replay, OOF percentile normalization,
-    and raw `r " " "` docstrings throughout.
+  - Advisory 3-minute early-invalidation flag (`early_cut_warn`) on
+    `short_fb_stop1.0` when bar-3 close is <= -0.25 ATR (leaves official
+    SL/TP accounting untouched).
+  - Logs resolved `LIVE_NT8` alerts to `data/live_alerts_log.csv`.
+* Reconnect-Safe Session Tracking & UI Hydration:
+  - `/ws/nt8` reconnects on the same trading day no longer wipe `state.tracker`
+    (preventing TP/SL/Net R counters from resetting mid-session).
+  - `/ws/ui` immediately pushes a `session_sync` payload with all current
+    alerts and `session_stats` so browser refreshes and `CopilotOverlay`
+    reloads stay 100% in sync with the server.
+* Backend Feedback Guard:
+  - Rejects empty `tag` on `/api/alert/{alert_id}/feedback` (HTTP 400).
 """
 
 import asyncio
+import csv
 import json
+from collections import deque
 from pathlib import Path
 from typing import Any
+
 import joblib
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, JSONResponse
 import uvicorn
-from live_feature_engine import LiveFeatureEngine
-from live_1s_engine import Live1sSpecialistEngine
-from news_calendar import NewsCalendarManager
-from news_wire import BreakingNewsWire
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from collections import deque
-from voice_journal import VoiceJournalManager, SETUP_AND_TRADE_TAGS
+from pydantic import BaseModel
 
-# Reuse verified Phase 3 & Phase 4 pipelines for zero-skew Historical Replay
-from train_regime_v2 import load_and_join_data, engineer_features
-from train_trend_specialists_v3 import add_v3_features
-from validate_fresh_breaks import add_fresh_break_triggers
+from live_1s_engine import Live1sSpecialistEngine
+from live_feature_engine import LiveFeatureEngine
+from news_calendar import NewsCalendarManager
+from news_wire import BreakingNewsWire
 from optimize_fresh_breaks import score_model
 from optimize_mean_reversion import add_mr_features_and_triggers
+from train_regime_v2 import engineer_features, load_and_join_data
+from train_trend_specialists_v3 import add_v3_features
+from validate_fresh_breaks import add_fresh_break_triggers
+from voice_journal import SETUP_AND_TRADE_TAGS, VoiceJournalManager
 
 BASE_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot")
 DATA_DIR = BASE_DIR / "data"
@@ -62,28 +65,24 @@ SPECIALIST_META = {
         "title": "Short Fresh Break",
         "side": "SHORT",
         "tier": "LIVE",
-        "note": "Primary verified edge (+0.072R OOF / +0.094R Lockbox)",
+        "note": "Primary verified edge (+0.072R OOF / +0.094R Lockbox) | 3m <= -0.25 ATR cut watch",
         "trigger_col": "short_fb",
     },
     "long_mr_stop1.5": {
         "title": "Long VWAP Mean-Rev",
         "side": "LONG",
         "tier": "CONDITIONAL",
-        "note": "Hard veto: bear 1m/2m stack | Best in RTH (09:30-16:00) A+ (>=p85)",
+        "note": "Hard veto: bear 1m/2m stack | Enforced A+ only (>=p85)",
         "trigger_col": "long_mr",
     },
     "short_mr_stop1.5": {
         "title": "Short VWAP Mean-Rev",
         "side": "SHORT",
         "tier": "SHADOW",
-        "note": "Paper-observe only (-0.047R full-year OOF)",
+        "note": "Paper-observe only (-0.047R full-year OOF) | Gate: P(Trend Up) < 75%",
         "trigger_col": "short_mr",
     },
 }
-
-
-import csv
-from pydantic import BaseModel
 
 FEEDBACK_LOG_PATH = DATA_DIR / "feedback_episodes.jsonl"
 ALERTS_CSV_PATH = DATA_DIR / "live_alerts_log.csv"
@@ -119,10 +118,61 @@ class FeedbackStore:
                     except Exception:
                         pass
 
-    def save_episode(self, episode: dict[str, Any]) -> None:
+    @staticmethod
+    def _episode_match_key(ep: dict[str, Any]) -> tuple[str, str, str]:
+        return (
+            str(ep.get("trading_day", "") or ""),
+            str(ep.get("time_et", "") or ""),
+            str(ep.get("spec_key", "") or ""),
+        )
+
+    def _rewrite_file(self) -> None:
+        r"""Atomically rewrite the JSONL file from in-memory episodes."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+        with tmp_path.open("w", encoding="utf-8") as f:
+            for ep in self.episodes:
+                f.write(json.dumps(ep) + "\n")
+        tmp_path.replace(self.path)
+
+    def save_episode(self, episode: dict[str, Any]) -> bool:
+        r"""
+        Insert a new feedback episode or update an existing one in-place
+        (matched by trading_day, time_et, spec_key). Returns True if an
+        existing episode was updated, False if a new episode was appended.
+        """
+        key = self._episode_match_key(episode)
+        existing_idx = None
+        if all(key):
+            for idx in range(len(self.episodes) - 1, -1, -1):
+                if self._episode_match_key(self.episodes[idx]) == key:
+                    existing_idx = idx
+                    break
+        else:
+            aid = episode.get("alert_id")
+            for idx in range(len(self.episodes) - 1, -1, -1):
+                ep = self.episodes[idx]
+                if (
+                    ep.get("alert_id") == aid
+                    and ep.get("time_et") == episode.get("time_et")
+                    and ep.get("spec_key") == episode.get("spec_key")
+                ):
+                    existing_idx = idx
+                    break
+
+        if existing_idx is not None:
+            prev = self.episodes[existing_idx]
+            if not episode.get("features") and prev.get("features"):
+                episode = {**episode, "features": prev["features"]}
+            self.episodes[existing_idx] = episode
+            self._rewrite_file()
+            return True
+
         self.episodes.append(episode)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(episode) + "\n")
+        return False
 
     def find_veto_match(
         self,
@@ -179,6 +229,7 @@ class FeedbackStore:
             return None
         return None
 
+
 app = FastAPI(title="NQ Quant Copilot Sidecar")
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(exist_ok=True)
@@ -206,7 +257,7 @@ def safe_float(val: Any, default: float = 0.0) -> float:
 class AlertTracker:
     r"""
     Tracks active and completed alerts bar-by-bar using conservative
-    triple-barrier rules (SL priority on same-bar touch, 15m timeout,
+    triple-barrier rules (SL priority on same-bar touch, horizon timeout,
     and 2-tick slippage deduction).
     """
 
@@ -215,12 +266,17 @@ class AlertTracker:
         self.reset()
 
     def reset(self) -> None:
-        r"""Clear tracked alerts when starting a new replay or trading session."""
+        r"""Clear tracked alerts when starting a new replay or new trading day."""
         self.next_id: int = 1
         self.alerts: list[dict[str, Any]] = []
         self.snapshots: dict[int, dict[str, float]] = {}
+        self.active_trading_day: str = ""
 
     def register(self, alert: dict[str, Any], feature_snapshot: dict[str, float] | None = None) -> dict[str, Any]:
+        tday = str(alert.get("trading_day", "") or "")
+        if tday and not self.active_trading_day:
+            self.active_trading_day = tday
+
         record = {
             **alert,
             "id": self.next_id,
@@ -230,13 +286,15 @@ class AlertTracker:
             "exit_time_et": None,
             "net_r": 0.0,
             "feedback": None,
+            "early_cut_warn": False,
+            "early_cut_px": None,
         }
         if feature_snapshot is not None:
             self.snapshots[record["id"]] = feature_snapshot
         self.next_id += 1
         self.alerts.append(record)
         return record
-        
+
     def update_on_bar(self, high_px: float, low_px: float, close_px: float, time_str: str) -> list[dict[str, Any]]:
         r"""
         Advance all OPEN alerts by one 1-minute bar. Returns the list of
@@ -261,25 +319,44 @@ class AlertTracker:
                 tp_hit = low_px <= a["tgt_px"]
                 mtm_r = (a["entry_px"] - close_px) / stop_dist
 
+            resolved_now = False
             # Conservative tie-break: same-bar SL + TP touch counts as SL HIT
             if sl_hit:
                 a["status"] = "SL HIT"
                 a["exit_px"] = a["stop_px"]
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(-1.0 - friction_r, 3)
+                resolved_now = True
             elif tp_hit:
                 a["status"] = "TP HIT"
                 a["exit_px"] = a["tgt_px"]
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(reward_r - friction_r, 3)
+                resolved_now = True
             elif a["bars_elapsed"] >= a["horizon_bars"]:
                 a["status"] = "TIMEOUT"
                 a["exit_px"] = round_tick(close_px)
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(mtm_r - friction_r, 3)
+                resolved_now = True
             else:
                 # Still open: track live floating R (net of friction)
                 a["net_r"] = round(mtm_r - friction_r, 3)
+
+                # Advisory 3m early-invalidation check for Short Fresh Break
+                if (
+                    a.get("spec_key") == "short_fb_stop1.0"
+                    and a["bars_elapsed"] == 3
+                    and not a.get("early_cut_warn")
+                ):
+                    atr_ref = max(safe_float(a.get("atr_14", 0.0)), 0.25)
+                    unr_atr = (a["entry_px"] - close_px) / atr_ref
+                    if unr_atr <= -0.25:
+                        a["early_cut_warn"] = True
+                        a["early_cut_px"] = round_tick(close_px)
+
+            if resolved_now:
+                self._log_resolved(a)
 
             updated.append(dict(a))
         return updated
@@ -301,19 +378,21 @@ class AlertTracker:
             a["exit_px"] = round_tick(close_px)
             a["exit_time_et"] = time_str
             a["net_r"] = round(mtm_r - friction_r, 3)
+            self._log_resolved(a)
             closed.append(dict(a))
         return closed
 
     def get_session_stats(self) -> dict[str, Any]:
-        r"""Summarize outcomes for actionable (non-SHADOW) alerts and all alerts."""
-        actionable = [a for a in self.alerts if a["tier"] != "SHADOW"]
+        r"""Summarize outcomes for actionable (LIVE + CONDITIONAL, non-SHADOW) alerts."""
+        actionable = [a for a in self.alerts if str(a.get("tier", "")).upper() != "SHADOW"]
         closed_act = [a for a in actionable if a["status"] != "OPEN"]
         return {
             "tp": sum(1 for a in actionable if a["status"] == "TP HIT"),
             "sl": sum(1 for a in actionable if a["status"] == "SL HIT"),
             "to": sum(1 for a in actionable if a["status"] in ("TIMEOUT", "EOD")),
             "open": sum(1 for a in actionable if a["status"] == "OPEN"),
-            "live_net_r": round(sum(a["net_r"] for a in closed_act), 2),
+            "live_net_r": round(sum(float(a["net_r"]) for a in closed_act), 2),
+            "shadow_count": sum(1 for a in self.alerts if str(a.get("tier", "")).upper() == "SHADOW"),
             "total_alerts": len(self.alerts),
         }
 
@@ -381,6 +460,7 @@ class CopilotState:
 
 state = CopilotState()
 
+
 @app.on_event("startup")
 async def on_startup():
     state.voice.attach_event_loop(asyncio.get_running_loop())
@@ -395,7 +475,7 @@ def get_window_status(ts_et: pd.Timestamp) -> tuple[bool, str]:
     if 9 * 60 + 30 <= mod <= 16 * 60:
         return True, "09:30-16:00 RTH"
     return False, "OFF-WINDOW"
-    
+
 
 FEATURE_LABELS = {
     "vwap_z": "VWAP Z",
@@ -449,7 +529,6 @@ def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec
     Build a human-readable trigger explanation plus exact per-feature linear
     contributions (`scaled_x * coef`) showing why the specialist scored high.
     """
-    # 1. Human-readable trigger context
     if key == "short_fb_stop1.0":
         bars = int(safe_float(row.get("bars_in_bear_stack", 1), 1))
         fresh = int(safe_float(row.get("fresh_bear_5m_break", 0), 0))
@@ -469,7 +548,6 @@ def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec
     drivers = []
     cautions = []
 
-    # 2. Exact linear contributions for Pipeline(imp -> sc -> clf|reg)
     model = spec["model"]
     feats = spec["features"]
     try:
@@ -524,7 +602,13 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     bundle = state.bundle
     ts_et = pd.Timestamp(row["bar_end_et"])
     time_hms = ts_et.strftime("%H:%M:%S")
+    cur_tday = str(row.get("trading_day", "") or "")
     in_window, window_label = get_window_status(ts_et)
+
+    # Reset tracker automatically only when rolling over to a new trading day in LIVE mode
+    if mode == "LIVE_NT8" and cur_tday and state.tracker.active_trading_day and cur_tday != state.tracker.active_trading_day:
+        state.tracker.reset()
+        state.tracker.active_trading_day = cur_tday
 
     close_px = safe_float(row["close"])
     high_px = safe_float(row.get("high", close_px), close_px)
@@ -548,7 +632,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     row_df["prob_chop"] = p_chop
     row_df["prob_trend_up"] = p_up
     row_df["prob_trend_down"] = p_down
-    
+
     if mode == "LIVE_NT8":
         snap = {
             f: (safe_float(row_df.iloc[0].get(f, np.nan), np.nan))
@@ -572,7 +656,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         state.news_wire.is_paused() if mode == "LIVE_NT8" else (False, None)
     )
     in_news_blackout = in_news_blackout or in_wire_pause
-        
+
     for key, spec in bundle["specialists"].items():
         meta = SPECIALIST_META[key]
         triggered = bool(row.get(meta["trigger_col"], False))
@@ -589,11 +673,18 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                 and safe_float(row.get("dist_ema9_5m", 0.0)) < 0.0
             )
         )
-        hard_veto = (key == "long_mr_stop1.5") and is_bear_1m2m
+        hard_veto = (
+            ((key == "long_mr_stop1.5") and is_bear_1m2m)
+            or ((key == "short_mr_stop1.5") and (p_up >= 0.75))
+        )
 
-        is_alert = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_alert"])
         is_a_plus = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_a_plus"])
-        
+        if key == "long_mr_stop1.5":
+            # Enforce A+ only (>= p85) on top of bear_1m2m veto
+            is_alert = is_a_plus
+        else:
+            is_alert = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_alert"])
+
         stop_dist = spec["stop_atr"] * atr_14
         tgt_dist = spec["target_atr"] * atr_14
         if meta["side"] == "LONG":
@@ -630,13 +721,13 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             }
             feat_snap = {k: (v if np.isfinite(v) else None) for k, v in feat_snap.items()}
             veto_match = state.feedback.find_veto_match(key, spec, X_spec)
-            
+
             rec = state.tracker.register(
                 {
                     "mode": mode,
                     "spec_key": key,
                     "time_et": time_hms,
-                    "trading_day": str(row.get("trading_day", "")),
+                    "trading_day": cur_tday,
                     "specialist": meta["title"],
                     "side": meta["side"],
                     "tier": meta["tier"],
@@ -661,11 +752,11 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     s1_status = state.engine_1s.get_status_dict(close_px, atr_fallback=atr_14)
     if s1_status is not None:
         spec_results[s1_status["key"]] = s1_status
-        
+
     return {
         "type": "bar_update",
         "mode": mode,
-        "trading_day": str(row.get("trading_day", "")),
+        "trading_day": cur_tday,
         "time_et": ts_et.strftime("%Y-%m-%d %H:%M:%S ET"),
         "hhmm": ts_et.strftime("%H:%M"),
         "in_window": in_window,
@@ -706,10 +797,9 @@ def ensure_replay_data_loaded() -> list[str]:
     df = add_fresh_break_triggers(df)
     df, _ = add_mr_features_and_triggers(df)
 
-    # Extend replay window to 11:50 ET so 11:30 alerts have the full 15m horizon to resolve
     mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
     df = df[(mod >= 5 * 60 + 55) & (mod <= 16 * 60 + 20)].reset_index(drop=True)
-    
+
     state.replay_df = df
     days = sorted(df["trading_day"].unique())
     state.replay_days = list(reversed(days[-66:]))
@@ -737,7 +827,6 @@ async def run_replay_loop(trading_day: str, speed_bps: float) -> None:
             await state.broadcast(payload)
             await asyncio.sleep(delay)
 
-        # Mark-to-market any alerts still open at the end of the replay window
         if len(day_df) > 0:
             last_row = day_df.iloc[-1]
             eod_closed = state.tracker.close_remaining_eod(
@@ -767,7 +856,7 @@ async def get_news_schedule():
     r"""Return cached weekly USD ForexFactory events for the browser countdown."""
     data = await asyncio.to_thread(state.news.get_schedule_payload)
     return JSONResponse(data)
-    
+
 
 class PauseToggleRequest(BaseModel):
     enabled: bool | None = None
@@ -791,7 +880,7 @@ async def update_news_wire_pause(req: PauseToggleRequest):
         pause_st = state.news_wire.set_auto_pause(not state.news_wire.auto_pause_enabled)
     await state.broadcast({"type": "news_wire_pause", "pause": pause_st})
     return JSONResponse({"pause": pause_st})
-    
+
 
 class EpisodePatch(BaseModel):
     transcript: str | None = None
@@ -829,7 +918,6 @@ async def get_journal_days():
 @app.get("/api/journal/{day}")
 async def get_journal_day(day: str):
     eps = state.voice.load_day_episodes(day)
-    # Strip heavy 137-feature dict from UI payload (remains saved in episodes.jsonl)
     slim = [{k: v for k, v in e.items() if k != "features"} for e in reversed(eps)]
     return JSONResponse({"day": day, "episodes": slim})
 
@@ -855,7 +943,7 @@ async def serve_favicon():
     if ico.exists():
         return FileResponse(ico, media_type="image/x-icon")
     return FileResponse(STATIC_DIR / "feruza_logo.png", media_type="image/png")
-    
+
 
 @app.get("/api/replay/days")
 async def get_replay_days():
@@ -888,15 +976,24 @@ async def stop_replay():
 
 
 @app.post("/api/alert/{alert_id}/feedback")
+@app.put("/api/alert/{alert_id}/feedback")
 async def submit_alert_feedback(alert_id: int, req: FeedbackRequest):
-    r"""Save user VETO/APPROVE feedback and freeze the alert's 137-feature vector."""
+    r"""Save or update user VETO/APPROVE feedback and freeze the alert's feature vector."""
+    vote = req.vote.strip().upper()
+    if vote not in ("VETO", "APPROVE"):
+        return JSONResponse({"error": "Vote must be VETO or APPROVE"}, status_code=400)
+
+    tag = req.tag.strip()
+    if not tag:
+        return JSONResponse({"error": "Reason tag is required"}, status_code=400)
+
     target = next((a for a in state.tracker.alerts if a["id"] == alert_id), None)
     if target is None:
         return JSONResponse({"error": "Alert not found"}, status_code=404)
 
     fb = {
-        "vote": req.vote.upper(),
-        "tag": req.tag.strip(),
+        "vote": vote,
+        "tag": tag,
         "note": req.note.strip(),
     }
     target["feedback"] = fb
@@ -914,13 +1011,22 @@ async def submit_alert_feedback(alert_id: int, req: FeedbackRequest):
         **fb,
         "features": state.tracker.snapshots.get(alert_id, {}),
     }
-    state.feedback.save_episode(episode)
-    return JSONResponse({"status": "saved", "alert_id": alert_id, "feedback": fb})
+    updated = state.feedback.save_episode(episode)
+    await state.broadcast({
+        "type": "alert_feedback_updated",
+        "alert_id": alert_id,
+        "feedback": fb,
+    })
+    return JSONResponse({
+        "status": "updated" if updated else "saved",
+        "alert_id": alert_id,
+        "feedback": fb,
+    })
 
 
 @app.websocket("/ws/ui")
 async def websocket_ui(ws: WebSocket):
-    r"""Browser dashboard WebSocket endpoint."""
+    r"""Browser dashboard & NT8 CopilotOverlay WebSocket endpoint."""
     await ws.accept()
     state.ui_clients.add(ws)
     await ws.send_json({
@@ -929,6 +1035,13 @@ async def websocket_ui(ws: WebSocket):
         "nt8_connected": state.nt8_connected,
         "replay_running": state.replay_running,
     })
+    # Immediately hydrate newly connected browser tabs & NT8 overlays with active session state
+    if state.tracker.alerts:
+        await ws.send_json({
+            "type": "session_sync",
+            "alerts": [dict(a) for a in state.tracker.alerts],
+            "session_stats": state.tracker.get_session_stats(),
+        })
     try:
         while True:
             await ws.receive_text()
@@ -941,7 +1054,9 @@ async def websocket_nt8(ws: WebSocket):
     r"""NinjaTrader 8 C# Streamer ingestion endpoint (Phase 5C)."""
     await ws.accept()
     state.nt8_connected = True
-    state.tracker.reset()
+    # Only reset tracker if we were previously in REPLAY mode; preserve same-day live session on reconnect
+    if state.tracker.alerts and state.tracker.alerts[-1].get("mode") != "LIVE_NT8":
+        state.tracker.reset()
     await state.broadcast({
         "type": "status",
         "message": "NinjaTrader 8 connected. Waiting for warmup / live bars...",
@@ -971,15 +1086,14 @@ async def websocket_nt8(ws: WebSocket):
                     asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
 
             elif mtype == "live_1s_bar":
-                dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
-                
+                rec, spec_st = None, None
                 in_wire_pause, _ = state.news_wire.is_paused()
                 if not in_wire_pause:
                     dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
                     rec, spec_st = state.engine_1s.on_1s_bar(
                         msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
                     )
-    
+
                 if rec is not None and state.last_live_payload is not None:
                     p1s = dict(state.last_live_payload)
                     p1s["market"] = {**p1s["market"], "close": rec["entry_px"]}
@@ -988,7 +1102,7 @@ async def websocket_nt8(ws: WebSocket):
                     p1s["alert_updates"] = []
                     p1s["session_stats"] = state.tracker.get_session_stats()
                     await state.broadcast(p1s)
-                 
+
     except WebSocketDisconnect:
         state.nt8_connected = False
         await state.broadcast({
@@ -1004,27 +1118,7 @@ async def websocket_nt8(ws: WebSocket):
             "message": f"NT8 handler error: {exc}",
             "nt8_connected": False,
         })
-        
-        
-"""
-@app.websocket("/ws/nt8")
-async def websocket_nt8(ws: WebSocket):
-    r " " "NinjaTrader 8 C# Streamer ingestion endpoint (Step 5C)." " "
-    await ws.accept()
-    state.nt8_connected = True
-    await state.broadcast({"type": "status", "message": "NinjaTrader 8 connected.", "nt8_connected": True})
-    try:
-        while True:
-            raw = await ws.receive_text()
-            msg = json.loads(raw)
-            if msg.get("type") == "feature_bar":
-                row_df = pd.DataFrame([msg["data"]])
-                payload = score_row(row_df, mode="LIVE_NT8")
-                await state.broadcast(payload)
-    except WebSocketDisconnect:
-        state.nt8_connected = False
-        await state.broadcast({"type": "status", "message": "NinjaTrader 8 disconnected.", "nt8_connected": False})
-"""
+
 
 if __name__ == "__main__":
     print(f"Loaded {BUNDLE_PATH.name} ({state.bundle['version']})")
@@ -1038,4 +1132,3 @@ if __name__ == "__main__":
         ws_ping_interval=20.0,
         ws_ping_timeout=60.0,
     )
-    

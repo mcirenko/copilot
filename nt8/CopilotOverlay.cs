@@ -1,14 +1,17 @@
 /*
- * CopilotOverlay.cs — NinjaTrader 8 Live Alert Chart Overlay (Phase 6)
- * =====================================================================
+ * CopilotOverlay.cs — NinjaTrader 8 Live Alert Chart Overlay (Phase 6.1)
+ * ======================================================================
  *
- * Lightweight, display-only indicator for your main trading charts (1m/2m/5m).
- * Connects read-only to Feruza's `/ws/ui` WebSocket, draws Entry / SL / TP
- * horizontal lines + labels on NQ and MNQ charts, and automatically clears
- * them when an alert resolves (TP HIT / SL HIT / TIMEOUT / EOD).
- *
- * Safe on charts where you switch tickers: automatically stays dormant on
- * non-NQ/MNQ instruments with zero data-series or warmup overhead.
+ * Fixes & Improvements:
+ * * Handles Python's spaced JSON (`"type": "status"`) so Replay start/stop
+ *   clears old overlays cleanly, while same-day NT8 reconnects preserve active
+ *   drawings.
+ * * Supports `session_sync` on `/ws/ui` connect so reloading or switching a
+ *   chart immediately re-draws all currently OPEN alerts.
+ * * Adds advisory `CUT? 3m` tag to the top-right banner when `early_cut_warn`
+ *   triggers on `Short Fresh Break`.
+ * * Logs every drawn, skipped (SHADOW / A+ filter), or resolved alert to the
+ *   NinjaScript Output window for instant verification across all specialists.
  */
 
 #region Using declarations
@@ -49,6 +52,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             public double TgtPx;
             public double PctRank;
             public double NetR;
+            public bool EarlyCutWarn;
         }
 
         private bool _isNqChart;
@@ -124,7 +128,6 @@ namespace NinjaTrader.NinjaScript.Indicators
             if (!_isNqChart || State != State.Realtime)
                 return;
 
-            // Keep right-edge text labels anchored to the current bar as new bars print
             bool hasActive;
             lock (_alertLock)
                 hasActive = _activeAlerts.Count > 0;
@@ -192,9 +195,10 @@ namespace NinjaTrader.NinjaScript.Indicators
             if (string.IsNullOrEmpty(json))
                 return;
 
-            // Clear chart lines if a new replay or fresh NT8 session starts
-            if (json.Contains("\"type\":\"status\"") &&
-                (json.Contains("Replaying ") || json.Contains("Replay stopped") || json.Contains("NinjaTrader 8 connected")))
+            string msgType = ExtractString(json, "type", "");
+
+            // Clear chart lines on Replay start/stop (matches Python's spaced JSON)
+            if (msgType == "status" && (json.Contains("Replaying ") || json.Contains("Replay stopped")))
             {
                 bool hadAny;
                 lock (_alertLock)
@@ -206,6 +210,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                     ScheduleRedraw();
                 return;
             }
+
+            if (msgType != "bar_update" && msgType != "alert_updates_only" && msgType != "session_sync")
+                return;
 
             if (!json.Contains("\"alerts\"") && !json.Contains("\"alert_updates\""))
                 return;
@@ -227,17 +234,42 @@ namespace NinjaTrader.NinjaScript.Indicators
                     if (a.Status != "OPEN")
                     {
                         if (_activeAlerts.Remove(a.Id))
+                        {
+                            Print(string.Format(CultureInfo.InvariantCulture,
+                                "CopilotOverlay: Cleared #{0} ({1}) -> {2} ({3:+0.00;-0.00;0.00}R)",
+                                a.Id, a.Specialist, a.Status, a.NetR));
                             changed = true;
+                        }
                         continue;
                     }
 
                     if (!ShowShadowAlerts && a.Tier == "SHADOW")
+                    {
+                        if (msgType != "alert_updates_only")
+                            Print(string.Format(CultureInfo.InvariantCulture,
+                                "CopilotOverlay: Skipped #{0} ({1}) — SHADOW tier (enable ShowShadowAlerts to plot)",
+                                a.Id, a.Specialist));
                         continue;
+                    }
                     if (ShowOnlyAPlus && a.Grade != "A+")
+                    {
+                        if (msgType != "alert_updates_only")
+                            Print(string.Format(CultureInfo.InvariantCulture,
+                                "CopilotOverlay: Skipped #{0} ({1}) — Grade {2} (ShowOnlyAPlus enabled)",
+                                a.Id, a.Specialist, a.Grade));
                         continue;
+                    }
 
+                    bool isNew = !_activeAlerts.ContainsKey(a.Id);
                     _activeAlerts[a.Id] = a;
                     changed = true;
+
+                    if (isNew)
+                    {
+                        Print(string.Format(CultureInfo.InvariantCulture,
+                            "CopilotOverlay: Drawing #{0} {1} [{2}/{3}] {4} @ {5:0.00} SL {6:0.00} TP {7:0.00}",
+                            a.Id, a.Specialist, a.Tier, a.Grade, a.Side, a.EntryPx, a.StopPx, a.TgtPx));
+                    }
                 }
             }
 
@@ -260,7 +292,6 @@ namespace NinjaTrader.NinjaScript.Indicators
             if (!_isNqChart || CurrentBar < 1)
                 return;
 
-            // Remove previous draw objects cleanly
             foreach (string tag in _drawnTags)
                 RemoveDrawObject(tag);
             _drawnTags.Clear();
@@ -280,8 +311,9 @@ namespace NinjaTrader.NinjaScript.Indicators
             {
                 string prefix = "CopilotOvl_" + a.Id + "_";
                 bool isLong = a.Side == "LONG";
+                string cutTag = a.EarlyCutWarn ? " [CUT? 3m]" : "";
                 string shortTitle = string.Format(CultureInfo.InvariantCulture,
-                    "#{0} {1} [{2}] {3:0.0}%", a.Id, a.Specialist, a.Grade, a.PctRank);
+                    "#{0} {1} [{2}] {3:0.0}%{4}", a.Id, a.Specialist, a.Grade, a.PctRank, cutTag);
 
                 double riskPts = Math.Abs(a.EntryPx - a.StopPx);
                 double rewPts = Math.Abs(a.TgtPx - a.EntryPx);
@@ -293,7 +325,7 @@ namespace NinjaTrader.NinjaScript.Indicators
 
                 string tEntLbl = prefix + "ENT_L";
                 Draw.Text(this, tEntLbl, false,
-                    string.Format(CultureInfo.InvariantCulture, "  {0} {1:0.00} ({2})", a.Side, a.EntryPx, a.Grade),
+                    string.Format(CultureInfo.InvariantCulture, "  #{0} {1} {2:0.00} ({3}){4}", a.Id, a.Side, a.EntryPx, a.Grade, cutTag),
                     0, a.EntryPx, isLong ? 12 : -12, Brushes.DodgerBlue, labelFont,
                     TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
                 _drawnTags.Add(tEntLbl);
@@ -410,6 +442,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 TgtPx = tgt,
                 PctRank = ExtractDouble(objJson, "pct_rank", 0.0),
                 NetR = ExtractDouble(objJson, "net_r", 0.0),
+                EarlyCutWarn = ExtractBool(objJson, "early_cut_warn", false),
             };
         }
 
@@ -426,6 +459,12 @@ namespace NinjaTrader.NinjaScript.Indicators
             return double.TryParse(m.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out double v)
                 ? v
                 : fallback;
+        }
+
+        private static bool ExtractBool(string json, string key, bool fallback)
+        {
+            var m = Regex.Match(json, "\"" + key + "\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+            return m.Success ? m.Groups[1].Value.Equals("true", StringComparison.OrdinalIgnoreCase) : fallback;
         }
     }
 }
