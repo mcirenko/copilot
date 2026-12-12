@@ -263,6 +263,28 @@
     .levels.cols-4 { grid-template-columns: repeat(4, 1fr); }
     .levels .lbl { font-size: 10px; color: var(--muted); }
     .levels .val { font-size: 13.5px; font-weight: 700; }
+    .spec-sizing {
+      margin-top: 7px; padding: 5px 8px; border-radius: 5px; background: #0d1117;
+      border: 1px solid var(--border); font-size: 11.5px; font-weight: 600;
+      display: flex; justify-content: space-between; align-items: center; gap: 6px;
+      color: #a5d6ff; font-variant-numeric: tabular-nums;
+    }
+    .spec-sizing.capped { border-color: var(--amber); color: #f2cc60; background: rgba(210,153,34,0.12); }
+    .spec-sizing.over-risk { border-color: var(--red); color: #ffa198; background: rgba(248,81,73,0.16); }
+    .risk-ctrl {
+      display: inline-flex; align-items: center; gap: 5px;
+      background: #21262d; border: 1px solid var(--border); border-radius: 6px;
+      padding: 2px 7px; font-size: 12px;
+    }
+    .risk-ctrl label { color: var(--muted); font-size: 11px; font-weight: 700; }
+    .risk-ctrl input[type="number"] {
+      width: 68px; background: #0d1117; color: var(--text); border: 1px solid var(--border);
+      border-radius: 4px; padding: 2px 5px; font-size: 12px; font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .risk-ctrl select {
+      padding: 2px 5px; font-size: 11.5px; font-weight: 700; background: #0d1117;
+    }
 
     @media (max-width: 1200px) {
       .main-layout { grid-template-columns: 1fr; }
@@ -285,6 +307,15 @@
     <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
       <span class="badge" id="clockBadge">--:--:-- ET</span>
       <span class="badge" id="windowBadge">OFF-WINDOW</span>
+      <div class="risk-ctrl" title="Fixed-dollar risk budget &amp; instrument mode (auto-saved to data/risk_config.json)">
+        <label for="riskUsdInput">Risk $</label>
+        <input id="riskUsdInput" type="number" value="500" min="50" step="50" onchange="updateRiskConfig()" />
+        <select id="riskModeSelect" onchange="updateRiskConfig()">
+          <option value="AUTO" selected>AUTO</option>
+          <option value="MNQ_ONLY">MNQ</option>
+          <option value="NQ_ONLY">NQ</option>
+        </select>
+      </div>
       <span class="badge" id="sizingBadge">ATR: --</span>
       <span class="badge" id="modeBadge">IDLE</span>
     </div>
@@ -388,7 +419,7 @@
             <thead>
               <tr>
                 <th>Time ET</th><th>Grade</th><th>Tier</th><th>Specialist</th><th>Side</th>
-                <th>Pct</th><th>Entry</th><th>Stop</th><th>Target</th>
+                <th>Pct</th><th>Size</th><th>Entry</th><th>Stop</th><th>Target</th>
                 <th>Outcome</th><th>Exit Px</th><th>Exit Time</th><th>Net R</th>
               </tr>
             </thead>
@@ -539,6 +570,13 @@
       return mainHtml;
     }
 
+    function sizeBadgeClass(szInfo) {
+      if (!szInfo) return "";
+      if (szInfo.over_risk) return "red";
+      if (szInfo.capped) return "amber";
+      return "blue";
+    }
+
     function renderAlertRowInner(a) {
       const scalpBadge = a.pre_open_scalp
         ? ` <span class="badge sm amber" title="09:15-09:29 ET pre-open scalp window">PRE-OPEN SCALP</span>`
@@ -546,6 +584,11 @@
       const tp1Line = (a.tp1_px !== null && a.tp1_px !== undefined)
         ? `<div class="tp1-sub ${a.tp1_hit ? 'hit' : ''}" title="TP1 (+1.0R): 50% scale-out &amp; move runner stop to BE">TP1 ${a.tp1_px}${a.tp1_hit ? ' ✓' : ''}</div>`
         : "";
+      const szLabel = a.sizing_label || a.sizing || "--";
+      const szCls = sizeBadgeClass(a.sizing_info);
+      const szTitle = a.sizing_info
+        ? `Budget $${a.sizing_info.budget_usd} · Eff Stop ${a.sizing_info.eff_stop_pts} pts`
+        : szLabel;
       return `
         <td>${a.time_et}</td>
         <td><span class="badge ${a.grade === 'A+' ? 'green' : 'blue'}">${a.grade}</span></td>
@@ -553,6 +596,7 @@
         <td><b>${a.specialist}</b>${scalpBadge}</td>
         <td style="color:${a.side === 'LONG' ? '#7ee787' : '#ffa198'}; font-weight:700;">${a.side}</td>
         <td>${a.pct_rank}%</td>
+        <td><span class="badge sm ${szCls}" title="${escapeHtml(szTitle)}">${escapeHtml(szLabel)}</span></td>
         <td>${a.entry_px}</td>
         <td style="color:var(--red);">${a.stop_px}</td>
         <td style="color:var(--green);">${a.tgt_px}${tp1Line}</td>
@@ -695,7 +739,7 @@
       }</div>`;
 
       return `
-        <td colspan="13" style="border-left: 3px solid ${sideBorder};">
+        <td colspan="14" style="border-left: 3px solid ${sideBorder};">
           <div class="rat-wrap">
             <span class="rat-trigger">${r.trigger_text || ""}</span>
             ${posChips}
@@ -852,6 +896,14 @@
               ${s.tp1_px != null ? `<div><div class="lbl">TP1 (+1.0R)</div><div class="val" style="color:#7ce8d2;">${s.tp1_px}</div></div>` : ""}
               <div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>
             </div>
+            ${(() => {
+              const sz = s.sizing_info;
+              const lbl = s.sizing_label || s.sizing || "";
+              if (!lbl) return "";
+              const cls = sz && sz.over_risk ? "over-risk" : (sz && sz.capped ? "capped" : "");
+              const tip = sz ? `Budget $${sz.budget_usd} · Eff Stop ${sz.eff_stop_pts} pts` : lbl;
+              return `<div class="spec-sizing ${cls}" title="${escapeHtml(tip)}"><span>SIZE (${s.stop_atr} ATR)</span><span>${escapeHtml(lbl)}</span></div>`;
+            })()}
           </div>`;
       });
     }
@@ -1059,12 +1111,76 @@
     setInterval(tickNewsBanner, 1000);
     setInterval(fetchNewsSchedule, 10 * 60 * 1000);
 
+    let currentRiskConfig = { risk_usd: 500, instrument_mode: "AUTO" };
+
+    function applyRiskConfigUI(cfg) {
+      if (!cfg) return;
+      currentRiskConfig = cfg;
+      const inp = document.getElementById("riskUsdInput");
+      const sel = document.getElementById("riskModeSelect");
+      if (inp && cfg.risk_usd != null) inp.value = cfg.risk_usd;
+      if (sel && cfg.instrument_mode) sel.value = cfg.instrument_mode;
+    }
+
+    function updateSizingBadge(atr14, refLabel, refInfo) {
+      const sb = document.getElementById("sizingBadge");
+      if (!sb) return;
+      if (atr14 == null || !refLabel) {
+        sb.textContent = atr14 != null ? `ATR ${atr14}` : "ATR: --";
+        sb.className = "badge";
+        return;
+      }
+      sb.textContent = `ATR ${atr14} · 1 ATR = ${refLabel}`;
+      const cls = refInfo && refInfo.over_risk ? "red" : (refInfo && refInfo.capped ? "amber" : "green");
+      sb.className = "badge " + cls;
+    }
+
+    async function updateRiskConfig() {
+      const inp = document.getElementById("riskUsdInput");
+      const sel = document.getElementById("riskModeSelect");
+      const riskUsd = Number(inp ? inp.value : 500);
+      const mode = sel ? sel.value : "AUTO";
+      if (!Number.isFinite(riskUsd) || riskUsd <= 0) {
+        if (inp) inp.style.borderColor = "var(--red)";
+        return;
+      }
+      if (inp) inp.style.borderColor = "";
+      try {
+        const res = await fetch("/api/risk_config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ risk_usd: riskUsd, instrument_mode: mode }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (data.risk_config) applyRiskConfigUI(data.risk_config);
+          if (data.atr_14 != null && data.ref_sizing_label) {
+            updateSizingBadge(data.atr_14, data.ref_sizing_label, data.ref_sizing_info);
+          }
+          if (data.specialists) renderSpecialists(data.specialists);
+        }
+      } catch (e) {}
+    }
+
+    fetch("/api/risk_config").then(r => r.json()).then(d => {
+      if (d && d.risk_config) applyRiskConfigUI(d.risk_config);
+    }).catch(() => {});
+
     function connectWS() {
       const ws = new WebSocket(`ws://${location.host}/ws/ui`);
       ws.onmessage = (ev) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === "status") {
           document.getElementById("statusLine").textContent = msg.message;
+          if (msg.risk_config) applyRiskConfigUI(msg.risk_config);
+          return;
+        }
+        if (msg.type === "risk_config_update") {
+          if (msg.risk_config) applyRiskConfigUI(msg.risk_config);
+          if (msg.atr_14 != null && msg.ref_sizing_label) {
+            updateSizingBadge(msg.atr_14, msg.ref_sizing_label, msg.ref_sizing_info);
+          }
+          if (msg.specialists) renderSpecialists(msg.specialists);
           return;
         }
 		if (msg.type === "session_sync") {
@@ -1107,9 +1223,11 @@
           wb.textContent = msg.window_label;
           wb.className = "badge " + (msg.in_window ? "green" : "");
 
-          const sb = document.getElementById("sizingBadge");
-          sb.textContent = `${msg.market.sizing_mode} (ATR ${msg.market.atr_14})`;
-          sb.className = "badge " + (msg.market.atr_14 < 30 ? "green" : "amber");
+          updateSizingBadge(
+            msg.market.atr_14,
+            msg.market.ref_sizing_label || msg.market.sizing_mode,
+            msg.market.ref_sizing_info
+          );
 
           const mb = document.getElementById("modeBadge");
           mb.textContent = msg.mode;

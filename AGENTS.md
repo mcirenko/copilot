@@ -16,6 +16,7 @@
 - `live_feature_engine.py` — Builds real-time 3-index (NQ, ES, YM) 1m + rolled-up 1s microstructure features from NT8 live/warmup bars (3,000-bar rolling buffer for full ETH PDH/PDL).
 - `live_1s_engine.py` — Multi-specialist 1-second intrabar engine (`short_ema9_pb_1s` [LIVE], `long_5m_ema9_dip_1s` [SHADOW]) using strictly prior closed 1m bear/bull/intraday-level context + real-time 5s/15s/60s order-flow deques.
 - `intraday_levels.py` — Shared zero-lookahead intraday magnet engine (`ETH PDH/PDL`, `ONH/ONL`, 60m `IBH/IBL`, `VWAP` & `±1σ`/`±2σ`), blocking-magnet detection (`MAGNET @ ...`), and `PRE-OPEN SCALP` (`09:15–09:29 ET`) tagging.
+- `risk_sizer.py` — Stateless fixed-dollar CME contract sizer (`NQ = $20/pt`, `MNQ = $2/pt`, floor-only budget guarantee, `OVER_RISK` guard, `AUTO`/`MNQ_ONLY`/`NQ_ONLY` modes, persisted to `data/risk_config.json`).
 - `news_calendar.py` — Weekly USD ForexFactory calendar blackout manager (`-3m` to `+2m` alert suppression).
 - `news_wire.py` — Live breaking macro news wire with 2-minute `CRITICAL` auto-pause.
 - `voice_journal.py` — Push-to-talk voice note recorder/transcriber (`Ctrl+Shift+Space`), syncing chart snapshots and 137-feature context to `data/journal/`.
@@ -27,7 +28,7 @@
 ### NinjaTrader 8 (C# Indicators)
 *(Edit in repo / sync to NT8 `Indicators` folder, then press `F5` in NinjaScript Editor to compile.)*
 - `CopilotStreamer.cs` — Single-chart multi-instrument (NQ/ES/YM) WebSocket streamer (`ws://127.0.0.1:8000/ws/nt8`). Sends chunked 1m warmup bars (default 2,880 bars = ~2 sessions), live 1m bars with 1s quote-test order flow, and live 1s NQ bars.
-- `CopilotOverlay.cs` — Display-only NQ/MNQ chart overlay (`ws://127.0.0.1:8000/ws/ui`). Draws Entry / SL / TP1 (+1.0R on trend shorts) / TP lines, `[PRE-OPEN SCALP]`, `[TP1 HIT -> BE]`, `[CUT? 3m]`, and `! MAGNET @ ...` banner tags; auto-clears on resolution and hydrates via `session_sync`.
+- `CopilotOverlay.cs` — Display-only NQ/MNQ chart overlay (`ws://127.0.0.1:8000/ws/ui`). Draws Entry / SL / TP1 (+1.0R on trend shorts) / TP lines, per-alert `sizing_label`, `[PRE-OPEN SCALP]`, `[TP1 HIT -> BE]`, `[CUT? 3m]`, and `! MAGNET @ ...` banner tags; auto-clears on resolution and hydrates via `session_sync`.
 
 ### Key Data & Logs (`data/`)
 - `copilot_live_bundle.joblib` — Active production model bundle (Regime v2 + 1m & 1s specialists + OOF quantiles/thresholds).
@@ -72,8 +73,8 @@
    - Live distance to key intraday magnets (`VWAP`, `±1σ`/`±2σ` VWAP, `ETH PDH/PDL`, `ONH/ONL`, 60m `IBH/IBL`) + `MAGNET @ ...` warning on Dashboard & NT8 banner.
    - `TP1 (+1.0R)` line + chime + separate advisory 50%-scale/BE runner Net R on trend shorts (`short_ema9_pb_1s`, `short_fb_stop1.0`).
    - `PRE-OPEN SCALP` tag on `09:15–09:29 ET` alerts.
-2. **Fixed-Dollar Risk / Contract Sizer (High Impact / Low Effort):**
-   - Replace the binary `30 ATR` MINIS/MICROS cutoff with exact contract count sizing (e.g., `risk_usd / (stop_atr * atr_14 * point_value)`).
+2. **Fixed-Dollar Risk / Contract Sizer (DONE):**
+   - Replaced binary `30 ATR` MINIS/MICROS cutoff with per-specialist CME contract sizing ([risk_sizer.py](file:///c:/Users/Freedom/Documents/Business/Trading/quants/copilot/risk_sizer.py), `/api/risk_config`, `data/risk_config.json`), floor-only budget guarantee, `OVER_RISK` guard, `AUTO` achievable-risk efficiency switchover, live Dashboard topbar/card/log UI, NT8 overlay `sizing_label`, and atomic `live_alerts_log.csv` migration.
 3. **Research `long_ema9_pb_1s` (DONE — Frozen in `SHADOW` `>= p85`):**
    - Direct 1s 1m-EMA9 bull mirror rejected; `long_5m_ema9_dip_1s` (`1.5/2.5 ATR`, 30m, `CORE_LEVELS_39`, enforced A+ only `>= p85`) deployed in `SHADOW` (bundle v1.2) with `< 1e-6` wall-clock feature parity; awaiting 30–50 live shadow trades in `live_alerts_log.csv` as true untouched OOS gate. Future bull-side alpha work should target **structural breakout/retest archetypes** (Opening Range, IBH/ONH break-and-hold, or fresh bull-stack continuation on a 45–60m horizon) rather than 1s dip-buying.
 4. **Weighted VETO Matcher & Rolling Live Calibration:**
@@ -90,8 +91,9 @@
 # Run the live sidecar & dashboard (http://127.0.0.1:8000)
 python copilot_server.py
 
-# Run offline hypothesis, SL & 1s feature parity tests
+# Run offline hypothesis, SL, risk sizer & 1s feature parity tests
 python test_feedback_hypotheses.py
 python test_sl_tightening.py
+python test_risk_sizer.py
 python test_long_1s_parity.py
 ```

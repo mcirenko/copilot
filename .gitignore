@@ -4,6 +4,7 @@ data/*.joblib
 data/*.csv
 data/*.jsonl
 data/ff_calendar_cache.json
+data/risk_config.json
 data/journal/
 
 # Python & IDE artifacts

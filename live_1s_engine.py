@@ -23,6 +23,7 @@ from intraday_levels import (
     find_blocking_magnets,
     is_pre_open_scalp,
 )
+from risk_sizer import compute_position_size
 
 
 def _round_tick(price: float, tick: float = 0.25) -> float:
@@ -43,7 +44,6 @@ class Live1sSpecialistEngine:
     def __init__(self, bundle: dict[str, Any], hist_nq_parquet: Path | None = None):
         raw_specs = bundle.get("specialists_1s") or {}
         self.specs: dict[str, dict[str, Any]] = dict(raw_specs)
-        self.mini_atr_cutoff: float = float(bundle.get("config", {}).get("mini_atr_cutoff", 30.0))
         self.sec_buf: deque[tuple[int, float, float, float]] = deque(maxlen=120)
         self.ctx: dict[str, Any] | None = None
         self.last_alert_epoch: dict[str, int] = {k: -1 for k in self.specs}
@@ -441,13 +441,19 @@ class Live1sSpecialistEngine:
             return bool(self.ctx["bull_5m_trend"] == 1)
         return bool(self.ctx["bear_stack"] == 1 or self.ctx["is_transition_bear"] >= 0.5)
 
-    def get_status_dicts(self, close_px: float, atr_fallback: float = 0.0) -> dict[str, dict[str, Any]]:
+    def get_status_dicts(
+        self,
+        close_px: float,
+        atr_fallback: float = 0.0,
+        risk_cfg: dict[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]:
         r"""Return live specialist card payloads for every registered 1s specialist."""
         out: dict[str, dict[str, Any]] = {}
         if not self.specs:
             return out
 
         atr = float(self.ctx["atr_14"]) if self.ctx else float(atr_fallback)
+        entry_px = _round_tick(close_px)
         for key, spec in self.specs.items():
             side = str(spec.get("side", "SHORT")).upper()
             stop_atr = float(spec["stop_atr"])
@@ -461,6 +467,7 @@ class Live1sSpecialistEngine:
                 tgt_px = _round_tick(close_px - tgt_atr * atr)
                 tp1_px = _round_tick(close_px - stop_atr * atr) if key in TP1_TREND_SHORT_SPECS else None
 
+            size_info = compute_position_size(abs(entry_px - stop_px), spec["tier"], risk_cfg)
             out[key] = {
                 "key": key,
                 "title": spec["title"],
@@ -476,16 +483,24 @@ class Live1sSpecialistEngine:
                 "thr_a_plus": round(float(spec["thr_a_plus"]), 4),
                 "stop_atr": stop_atr,
                 "target_atr": tgt_atr,
-                "entry_px": _round_tick(close_px),
+                "entry_px": entry_px,
                 "stop_px": stop_px,
                 "tp1_px": tp1_px,
                 "tgt_px": tgt_px,
+                "sizing": size_info["label"],
+                "sizing_label": size_info["label"],
+                "sizing_info": size_info,
             }
         return out
 
-    def get_status_dict(self, close_px: float, atr_fallback: float = 0.0) -> dict[str, Any] | None:
+    def get_status_dict(
+        self,
+        close_px: float,
+        atr_fallback: float = 0.0,
+        risk_cfg: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         r"""Backwards-compatible single-dict accessor returning short_ema9_pb_1s if loaded."""
-        all_st = self.get_status_dicts(close_px, atr_fallback=atr_fallback)
+        all_st = self.get_status_dicts(close_px, atr_fallback=atr_fallback, risk_cfg=risk_cfg)
         return all_st.get("short_ema9_pb_1s") or (next(iter(all_st.values()), None))
 
     def _compute_orderflow_metrics(self, sec_epoch: int) -> tuple[float, float, float, float]:
@@ -554,6 +569,7 @@ class Live1sSpecialistEngine:
         tracker: Any,
         feedback: Any,
         dominant_regime: str = "TREND DOWN",
+        risk_cfg: dict[str, Any] | None = None,
     ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
         r"""
         Ingest a completed 1-second NQ bar and evaluate all registered 1s specialists.
@@ -615,7 +631,6 @@ class Live1sSpecialistEngine:
 
         fired: list[tuple[dict[str, Any], dict[str, Any]]] = []
         pre_open_scalp = is_pre_open_scalp(ts_et)
-        sizing = "MINIS (NQ)" if atr < self.mini_atr_cutoff else "MICROS (MNQ)"
         entry_px = _round_tick(c)
 
         for key, spec, trig_type in candidates:
@@ -656,6 +671,7 @@ class Live1sSpecialistEngine:
                 tgt_px = _round_tick(c - tgt_atr * atr)
                 tp1_px = _round_tick(c - stop_atr * atr) if key in TP1_TREND_SHORT_SPECS else None
 
+            size_info = compute_position_size(abs(entry_px - stop_px), spec["tier"], risk_cfg)
             magnet_warning, magnet_text = find_blocking_magnets(
                 side, entry_px, tgt_px, atr, self.ctx.get("levels")
             )
@@ -676,7 +692,9 @@ class Live1sSpecialistEngine:
                     "tier": spec["tier"],
                     "grade": "A+" if is_a_plus else "ALERT",
                     "pct_rank": round(pct_rank, 1),
-                    "sizing": sizing,
+                    "sizing": size_info["label"],
+                    "sizing_label": size_info["label"],
+                    "sizing_info": size_info,
                     "entry_px": entry_px,
                     "stop_px": stop_px,
                     "tp1_px": tp1_px,
@@ -714,6 +732,9 @@ class Live1sSpecialistEngine:
                 "stop_px": stop_px,
                 "tp1_px": tp1_px,
                 "tgt_px": tgt_px,
+                "sizing": size_info["label"],
+                "sizing_label": size_info["label"],
+                "sizing_info": size_info,
             }
             fired.append((rec, spec_status))
 

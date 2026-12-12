@@ -60,6 +60,7 @@ namespace NinjaTrader.NinjaScript.Indicators
             public string RunnerStatus;
             public bool PreOpenScalp;
             public string MagnetText;
+            public string SizingLabel;
         }
 
         private bool _isNqChart;
@@ -276,10 +277,11 @@ namespace NinjaTrader.NinjaScript.Indicators
                         string tp1Log = !double.IsNaN(a.Tp1Px)
                             ? string.Format(CultureInfo.InvariantCulture, " TP1 {0:0.00}", a.Tp1Px)
                             : "";
+                        string szLog = !string.IsNullOrEmpty(a.SizingLabel) ? (" | " + a.SizingLabel) : "";
                         string magLog = !string.IsNullOrEmpty(a.MagnetText) ? (" | " + a.MagnetText) : "";
                         Print(string.Format(CultureInfo.InvariantCulture,
-                            "CopilotOverlay: Drawing #{0} {1} [{2}/{3}] {4} @ {5:0.00} SL {6:0.00}{7} TP {8:0.00}{9}",
-                            a.Id, a.Specialist, a.Tier, a.Grade, a.Side, a.EntryPx, a.StopPx, tp1Log, a.TgtPx, magLog));
+                            "CopilotOverlay: Drawing #{0} {1} [{2}/{3}]{4} {5} @ {6:0.00} SL {7:0.00}{8} TP {9:0.00}{10}",
+                            a.Id, a.Specialist, a.Tier, a.Grade, szLog, a.Side, a.EntryPx, a.StopPx, tp1Log, a.TgtPx, magLog));
                     }
                 }
             }
@@ -340,8 +342,9 @@ namespace NinjaTrader.NinjaScript.Indicators
                 _drawnTags.Add(tEnt);
 
                 string tEntLbl = prefix + "ENT_L";
+                string szEntryTag = !string.IsNullOrEmpty(a.SizingLabel) ? (" | " + a.SizingLabel) : "";
                 Draw.Text(this, tEntLbl, false,
-                    string.Format(CultureInfo.InvariantCulture, "  #{0} {1} {2:0.00} ({3}){4}", a.Id, a.Side, a.EntryPx, a.Grade, flagsTag),
+                    string.Format(CultureInfo.InvariantCulture, "  #{0} {1} {2:0.00} ({3}){4}{5}", a.Id, a.Side, a.EntryPx, a.Grade, szEntryTag, flagsTag),
                     0, a.EntryPx, isLong ? 12 : -12, Brushes.DodgerBlue, labelFont,
                     TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
                 _drawnTags.Add(tEntLbl);
@@ -391,9 +394,10 @@ namespace NinjaTrader.NinjaScript.Indicators
                     TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
                 _drawnTags.Add(tTpLbl);
 
+                string szBanner = !string.IsNullOrEmpty(a.SizingLabel) ? (" | " + a.SizingLabel) : "";
                 bannerLines.Add(string.Format(CultureInfo.InvariantCulture,
-                    "{0} | {1} @ {2:0.00} | SL {3:0.00}{4} | TP {5:0.00} | {6:+0.00;-0.00;0.00}R",
-                    shortTitle, a.Side, a.EntryPx, a.StopPx, tp1Banner, a.TgtPx, a.NetR));
+                    "{0}{1} | {2} @ {3:0.00} | SL {4:0.00}{5} | TP {6:0.00} | {7:+0.00;-0.00;0.00}R",
+                    shortTitle, szBanner, a.Side, a.EntryPx, a.StopPx, tp1Banner, a.TgtPx, a.NetR));
                 if (!string.IsNullOrEmpty(a.MagnetText))
                 {
                     bannerLines.Add("   ! " + a.MagnetText);
@@ -489,6 +493,7 @@ namespace NinjaTrader.NinjaScript.Indicators
                 RunnerStatus = ExtractString(objJson, "runner_status", ""),
                 PreOpenScalp = ExtractBool(objJson, "pre_open_scalp", false),
                 MagnetText = ExtractString(objJson, "magnet_text", ""),
+                SizingLabel = ExtractString(objJson, "sizing_label", ""),
             };
         }
 

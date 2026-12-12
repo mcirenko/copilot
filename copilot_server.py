@@ -57,6 +57,12 @@ from news_calendar import NewsCalendarManager
 from news_wire import BreakingNewsWire
 from optimize_fresh_breaks import score_model
 from optimize_mean_reversion import add_mr_features_and_triggers
+from risk_sizer import (
+    compute_position_size,
+    load_risk_config,
+    normalize_risk_config,
+    save_risk_config,
+)
 from train_regime_v2 import engineer_features, load_and_join_data
 from train_trend_specialists_v3 import add_v3_features
 from validate_fresh_breaks import add_fresh_break_triggers
@@ -94,6 +100,7 @@ SPECIALIST_META = {
 
 FEEDBACK_LOG_PATH = DATA_DIR / "feedback_episodes.jsonl"
 ALERTS_CSV_PATH = DATA_DIR / "live_alerts_log.csv"
+RISK_CONFIG_PATH = DATA_DIR / "risk_config.json"
 
 
 class FeedbackRequest(BaseModel):
@@ -499,13 +506,36 @@ class AlertTracker:
             "trading_day", "time_et", "spec_key", "specialist", "side", "tier",
             "grade", "pct_rank", "entry_px", "stop_px", "tgt_px", "status",
             "exit_px", "exit_time_et", "net_r", "atr_14", "regime",
+            "sizing_label", "sizing_qty", "actual_risk_usd",
         ]
+        # Atomically migrate legacy 17-column CSV header on first write without losing rows
+        if ALERTS_CSV_PATH.exists():
+            migrate_rows = None
+            with ALERTS_CSV_PATH.open("r", newline="", encoding="utf-8") as rf:
+                reader = csv.DictReader(rf)
+                existing_hdr = list(reader.fieldnames or [])
+                if existing_hdr and "sizing_label" not in existing_hdr:
+                    migrate_rows = list(reader)
+            if migrate_rows is not None:
+                tmp_path = ALERTS_CSV_PATH.with_suffix(".csv.tmp")
+                with tmp_path.open("w", newline="", encoding="utf-8") as wf:
+                    mw = csv.DictWriter(wf, fieldnames=cols)
+                    mw.writeheader()
+                    for r in migrate_rows:
+                        mw.writerow({c: r.get(c, "") for c in cols})
+                tmp_path.replace(ALERTS_CSV_PATH)
+
         write_hdr = not ALERTS_CSV_PATH.exists()
+        sz = a.get("sizing_info") or {}
+        row = {c: a.get(c, "") for c in cols}
+        row["sizing_label"] = a.get("sizing_label", sz.get("label", ""))
+        row["sizing_qty"] = sz.get("qty", "")
+        row["actual_risk_usd"] = sz.get("actual_risk_usd", "")
         with ALERTS_CSV_PATH.open("a", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=cols)
             if write_hdr:
                 w.writeheader()
-            w.writerow({c: a.get(c, "") for c in cols})
+            w.writerow(row)
 
 
 class CopilotState:
@@ -515,6 +545,7 @@ class CopilotState:
         self.bundle: dict[str, Any] = joblib.load(BUNDLE_PATH)
         slip = float(self.bundle["config"].get("slippage_pts", 0.50))
         self.tracker = AlertTracker(slippage_pts=slip)
+        self.risk_config: dict[str, Any] = load_risk_config(RISK_CONFIG_PATH)
         self.ui_clients: set[WebSocket] = set()
         self.replay_df: pd.DataFrame | None = None
         self.replay_days: list[str] = []
@@ -524,6 +555,7 @@ class CopilotState:
         self.live_engine = LiveFeatureEngine()
         self.engine_1s = Live1sSpecialistEngine(self.bundle, DATA_DIR / "NQ_1min_features.parquet")
         self.last_live_payload: dict[str, Any] | None = None
+        self.last_bar_payload: dict[str, Any] | None = None
         self.feedback = FeedbackStore(FEEDBACK_LOG_PATH)
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
         self.news_wire = BreakingNewsWire(
@@ -712,8 +744,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     atr_14 = safe_float(row["atr_14"])
     vwap = safe_float(row["vwap"])
     vwap_z = safe_float(row["vwap_z"])
-    mini_cutoff = float(bundle["config"]["mini_atr_cutoff"])
-    sizing_mode = "MINIS (NQ)" if atr_14 < mini_cutoff else "MICROS (MNQ)"
+    ref_size = compute_position_size(atr_14, "LIVE", state.risk_config)
+    sizing_mode = ref_size["label"]
 
     # Step 1: Resolve/update previously opened alerts on this new bar
     alert_updates = state.tracker.update_on_bar(high_px, low_px, close_px, time_hms)
@@ -785,6 +817,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
 
         stop_dist = spec["stop_atr"] * atr_14
         tgt_dist = spec["target_atr"] * atr_14
+        entry_px = round_tick(close_px)
         if meta["side"] == "LONG":
             stop_px = round_tick(close_px - stop_dist)
             tgt_px = round_tick(close_px + tgt_dist)
@@ -793,6 +826,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             stop_px = round_tick(close_px + stop_dist)
             tgt_px = round_tick(close_px - tgt_dist)
             tp1_px = round_tick(close_px - stop_dist) if key in TP1_TREND_SHORT_SPECS else None
+
+        size_info = compute_position_size(abs(entry_px - stop_px), meta["tier"], state.risk_config)
 
         spec_results[key] = {
             "key": key,
@@ -809,10 +844,13 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             "thr_a_plus": round(spec["thr_a_plus"], 4),
             "stop_atr": spec["stop_atr"],
             "target_atr": spec["target_atr"],
-            "entry_px": round_tick(close_px),
+            "entry_px": entry_px,
             "stop_px": stop_px,
             "tp1_px": tp1_px,
             "tgt_px": tgt_px,
+            "sizing": size_info["label"],
+            "sizing_label": size_info["label"],
+            "sizing_info": size_info,
         }
 
         if is_alert:
@@ -823,7 +861,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             feat_snap = {k: (v if np.isfinite(v) else None) for k, v in feat_snap.items()}
             veto_match = state.feedback.find_veto_match(key, spec, X_spec)
             magnet_warning, magnet_text = find_blocking_magnets(
-                meta["side"], round_tick(close_px), tgt_px, atr_14, intraday_levels
+                meta["side"], entry_px, tgt_px, atr_14, intraday_levels
             )
 
             rec = state.tracker.register(
@@ -837,8 +875,10 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                     "tier": meta["tier"],
                     "grade": "A+" if is_a_plus else "ALERT",
                     "pct_rank": round(pct_rank, 1),
-                    "sizing": sizing_mode,
-                    "entry_px": round_tick(close_px),
+                    "sizing": size_info["label"],
+                    "sizing_label": size_info["label"],
+                    "sizing_info": size_info,
+                    "entry_px": entry_px,
                     "stop_px": stop_px,
                     "tp1_px": tp1_px,
                     "tgt_px": tgt_px,
@@ -857,9 +897,11 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             )
             new_alerts.append(rec)
 
-    spec_results.update(state.engine_1s.get_status_dicts(close_px, atr_fallback=atr_14))
+    spec_results.update(
+        state.engine_1s.get_status_dicts(close_px, atr_fallback=atr_14, risk_cfg=state.risk_config)
+    )
 
-    return {
+    payload = {
         "type": "bar_update",
         "mode": mode,
         "trading_day": cur_tday,
@@ -871,6 +913,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             "close": round_tick(close_px),
             "atr_14": round(atr_14, 2),
             "sizing_mode": sizing_mode,
+            "ref_sizing_label": ref_size["label"],
+            "ref_sizing_info": ref_size,
             "vwap": round_tick(vwap),
             "vwap_z": round(vwap_z, 2),
             "ema9_5m": round_tick(safe_float(row.get("ema9_5m", close_px))),
@@ -890,6 +934,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         "alert_updates": alert_updates,
         "session_stats": state.tracker.get_session_stats(),
     }
+    state.last_bar_payload = payload
+    return payload
 
 
 def ensure_replay_data_loaded() -> list[str]:
@@ -957,6 +1003,84 @@ async def run_replay_loop(trading_day: str, speed_bps: float) -> None:
         pass
     finally:
         state.replay_running = False
+
+
+class RiskConfigRequest(BaseModel):
+    risk_usd: float | None = None
+    instrument_mode: str | None = None
+    include_slippage_pts: float | None = None
+    max_mnq: int | None = None
+    max_nq: int | None = None
+    auto_mini_efficiency: float | None = None
+    tier_multipliers: dict[str, float] | None = None
+
+
+def _recompute_live_sizing_payload() -> dict[str, Any]:
+    r"""Recompute topbar 1-ATR reference size & live specialist card sizing (leaving fired alerts frozen)."""
+    ref_size = None
+    ref_label = None
+    updated_specs = None
+    last_p = state.last_bar_payload or state.last_live_payload
+    if last_p is not None:
+        mkt = last_p.get("market") or {}
+        atr = safe_float(mkt.get("atr_14", 0.0))
+        if atr > 0:
+            ref_size = compute_position_size(atr, "LIVE", state.risk_config)
+            ref_label = ref_size["label"]
+            mkt["sizing_mode"] = ref_label
+            mkt["ref_sizing_label"] = ref_label
+            mkt["ref_sizing_info"] = ref_size
+        specs = last_p.get("specialists") or {}
+        if specs:
+            updated_specs = {}
+            for k, s in specs.items():
+                s_copy = dict(s)
+                entry_px = safe_float(s_copy.get("entry_px", 0.0))
+                stop_px = safe_float(s_copy.get("stop_px", 0.0))
+                stop_pts = abs(entry_px - stop_px) if (entry_px > 0 and stop_px > 0) else (safe_float(s_copy.get("stop_atr", 1.0)) * atr)
+                sz = compute_position_size(stop_pts, s_copy.get("tier", "LIVE"), state.risk_config)
+                s_copy["sizing"] = sz["label"]
+                s_copy["sizing_label"] = sz["label"]
+                s_copy["sizing_info"] = sz
+                updated_specs[k] = s_copy
+            last_p["specialists"] = updated_specs
+    return {
+        "atr_14": safe_float(((last_p or {}).get("market") or {}).get("atr_14", 0.0)) or None,
+        "ref_sizing_info": ref_size,
+        "ref_sizing_label": ref_label,
+        "specialists": updated_specs,
+    }
+
+
+@app.get("/api/risk_config")
+async def get_risk_config():
+    r"""Return current fixed-dollar risk & contract sizing configuration."""
+    return JSONResponse({"risk_config": state.risk_config})
+
+
+@app.post("/api/risk_config")
+async def update_risk_config(req: RiskConfigRequest):
+    r"""Validate, persist, and broadcast updated fixed-dollar risk & contract sizing config."""
+    merged = dict(state.risk_config)
+    patch = req.model_dump(exclude_none=True)
+    if "tier_multipliers" in patch:
+        tm = dict(merged.get("tier_multipliers") or {})
+        tm.update(patch.pop("tier_multipliers"))
+        merged["tier_multipliers"] = tm
+    merged.update(patch)
+    try:
+        saved = save_risk_config(RISK_CONFIG_PATH, merged)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+
+    state.risk_config = saved
+    live_recomp = _recompute_live_sizing_payload()
+    await state.broadcast({
+        "type": "risk_config_update",
+        "risk_config": saved,
+        **live_recomp,
+    })
+    return JSONResponse({"status": "saved", "risk_config": saved, **live_recomp})
 
 
 @app.get("/api/news")
@@ -1142,6 +1266,7 @@ async def websocket_ui(ws: WebSocket):
         "message": f"Connected to Copilot Sidecar ({state.bundle['version']}). Ready for Replay or Live NT8.",
         "nt8_connected": state.nt8_connected,
         "replay_running": state.replay_running,
+        "risk_config": state.risk_config,
     })
     # Immediately hydrate newly connected browser tabs & NT8 overlays with active session state
     if state.tracker.alerts:
@@ -1199,7 +1324,12 @@ async def websocket_nt8(ws: WebSocket):
                 if not in_wire_pause:
                     dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
                     fired_1s = state.engine_1s.on_1s_bar(
-                        msg["bar"], state.news, state.tracker, state.feedback, dominant_regime=dom_reg
+                        msg["bar"],
+                        state.news,
+                        state.tracker,
+                        state.feedback,
+                        dominant_regime=dom_reg,
+                        risk_cfg=state.risk_config,
                     )
 
                 if fired_1s and state.last_live_payload is not None:
@@ -1212,6 +1342,7 @@ async def websocket_nt8(ws: WebSocket):
                     p1s["alerts"] = [rec for rec, _ in fired_1s]
                     p1s["alert_updates"] = []
                     p1s["session_stats"] = state.tracker.get_session_stats()
+                    state.last_bar_payload = p1s
                     await state.broadcast(p1s)
 
     except WebSocketDisconnect:
