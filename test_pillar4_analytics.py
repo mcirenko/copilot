@@ -588,6 +588,123 @@ class TestPillar4Analytics(unittest.TestCase):
             finally:
                 cs.ALERTS_CSV_PATH = orig_csv
 
+    def test_6_day_rollover_1s_realtime_outcome_and_mae_mfe(self):
+        from fastapi.testclient import TestClient
+
+        with tempfile.TemporaryDirectory() as td:
+            csv_path = Path(td) / "live_alerts_log.csv"
+            orig_csv = cs.ALERTS_CSV_PATH
+            orig_alerts = list(cs.state.tracker.alerts)
+            orig_tday = cs.state.tracker.active_trading_day
+            orig_next_id = cs.state.tracker.next_id
+            cs.ALERTS_CSV_PATH = csv_path
+            try:
+                tracker = cs.AlertTracker(slippage_pts=0.50)
+
+                # 6a. Real-time 1s MAE/MFE, TP1 milestone, TP HIT resolution & no double-log on 1m close
+                a_short = tracker.register({
+                    "mode": "LIVE_NT8", "spec_key": "short_ema9_pb_1s",
+                    "time_et": "09:40:10", "trading_day": "2026-12-16",
+                    "specialist": "Short EMA9 Pullback (1s)", "side": "SHORT", "tier": "LIVE",
+                    "grade": "A+", "pct_rank": 90.0,
+                    "entry_px": 25000.0, "stop_px": 25020.0, "tgt_px": 24970.0,
+                    "stop_atr": 1.0, "target_atr": 1.5, "horizon_bars": 20, "atr_14": 20.0,
+                    "regime": "TREND DOWN",
+                })
+                self.assertEqual(a_short["mfe_pts"], 0.0)
+                self.assertEqual(a_short["mae_pts"], 0.0)
+
+                # 1s tick 1: floating update only -> ticks=[a_short], milestones=[], bars_elapsed stays 0
+                ms1, tk1 = tracker.update_on_1s_bar(25006.0, 24992.0, 24995.0, "09:40:11")
+                self.assertEqual(len(ms1), 0)
+                self.assertEqual(len(tk1), 1)
+                self.assertEqual(a_short["status"], "OPEN")
+                self.assertEqual(a_short["bars_elapsed"], 0)
+                self.assertAlmostEqual(a_short["mfe_pts"], 8.0, places=2)
+                self.assertAlmostEqual(a_short["mae_pts"], 6.0, places=2)
+                self.assertAlmostEqual(a_short["mfe_r"], 0.40, places=2)
+                self.assertAlmostEqual(a_short["mae_r"], 0.30, places=2)
+                self.assertAlmostEqual(a_short["net_pts"], 4.50, places=2)
+
+                # 1s tick 2: crosses TP1 (24980.0) -> milestone emitted immediately
+                ms2, tk2 = tracker.update_on_1s_bar(24996.0, 24979.0, 24982.0, "09:40:12")
+                self.assertEqual(len(ms2), 1)
+                self.assertEqual(len(tk2), 0)
+                self.assertTrue(a_short["tp1_hit"])
+                self.assertEqual(a_short["tp1_time_et"], "09:40:12")
+                self.assertEqual(a_short["status"], "OPEN")
+                self.assertAlmostEqual(a_short["mfe_pts"], 21.0, places=2)
+                self.assertAlmostEqual(a_short["mae_pts"], 6.0, places=2)
+
+                # 1s tick 3: crosses TP (24970.0) with overshoot to 24965.0 -> resolves immediately & caps MFE at 30.0
+                ms3, tk3 = tracker.update_on_1s_bar(24983.0, 24965.0, 24968.0, "09:40:13")
+                self.assertEqual(len(ms3), 1)
+                self.assertEqual(a_short["status"], "TP HIT")
+                self.assertEqual(a_short["exit_px"], 24970.0)
+                self.assertEqual(a_short["exit_time_et"], "09:40:13")
+                self.assertAlmostEqual(a_short["net_pts"], 29.50, places=2)
+                self.assertAlmostEqual(a_short["mfe_pts"], 30.0, places=2)
+                self.assertAlmostEqual(a_short["mae_pts"], 6.0, places=2)
+                self.assertAlmostEqual(a_short["mfe_r"], 1.50, places=2)
+
+                # Subsequent 1m bar close must NOT double-resolve or double-log
+                upd_1m = tracker.update_on_bar(25030.0, 24950.0, 24960.0, "09:41:00")
+                self.assertEqual(len(upd_1m), 0)
+                with csv_path.open("r", encoding="utf-8") as rf:
+                    csv_rows = list(csv.DictReader(rf))
+                self.assertEqual(len(csv_rows), 1)
+                self.assertEqual(csv_rows[0]["mfe_pts"], "30.0")
+                self.assertEqual(csv_rows[0]["mae_pts"], "6.0")
+
+                # 6b. Conservative same-1s-bar SL + TP touch resolves as SL HIT and caps MAE at stop distance
+                a_long = tracker.register({
+                    "mode": "REPLAY", "spec_key": "long_mr_stop1.5",
+                    "time_et": "09:42:00", "trading_day": "2026-12-16",
+                    "specialist": "Long VWAP Mean-Rev", "side": "LONG", "tier": "CONDITIONAL",
+                    "grade": "A+", "pct_rank": 90.0,
+                    "entry_px": 25000.0, "stop_px": 24970.0, "tgt_px": 25040.0,
+                    "stop_atr": 1.5, "target_atr": 2.0, "horizon_bars": 15, "atr_14": 20.0,
+                    "regime": "CHOP",
+                })
+                tracker.update_on_1s_bar(25010.0, 24995.0, 25005.0, "09:42:01")
+                self.assertAlmostEqual(a_long["mfe_pts"], 10.0, places=2)
+                ms_sl, _ = tracker.update_on_1s_bar(25045.0, 24960.0, 24965.0, "09:42:02")
+                self.assertEqual(len(ms_sl), 1)
+                self.assertEqual(a_long["status"], "SL HIT")
+                self.assertAlmostEqual(a_long["mae_pts"], 30.0, places=2)
+                self.assertAlmostEqual(a_long["mfe_pts"], 10.0, places=2)
+
+                # 6c. Prior-day rollover pruning + /ws/ui stale-day hiding
+                self.assertFalse(tracker.prune_to_trading_day("2026-12-16"))
+                self.assertEqual(len(tracker.alerts), 2)
+                self.assertTrue(tracker.prune_to_trading_day("2026-12-17"))
+                self.assertEqual(len(tracker.alerts), 0)
+                self.assertEqual(tracker.active_trading_day, "2026-12-17")
+
+                # Verify /ws/ui hides stale prior-day LIVE_NT8 alerts
+                cs.state.tracker.reset()
+                cs.state.tracker.register({
+                    "mode": "LIVE_NT8", "spec_key": "short_fb_stop1.0",
+                    "time_et": "14:00:00", "trading_day": "2020-01-01",
+                    "specialist": "Short Fresh Break", "side": "SHORT", "tier": "LIVE",
+                    "grade": "A+", "pct_rank": 90.0,
+                    "entry_px": 25000.0, "stop_px": 25020.0, "tgt_px": 24960.0,
+                    "stop_atr": 1.0, "target_atr": 2.0, "horizon_bars": 15, "atr_14": 20.0,
+                    "regime": "TREND DOWN",
+                })
+                client = TestClient(cs.app)
+                with client.websocket_connect("/ws/ui") as ws:
+                    _st = ws.receive_json()
+                    sync = ws.receive_json()
+                    self.assertEqual(sync["type"], "session_sync")
+                    self.assertEqual(sync["alerts"], [])
+                    self.assertEqual(sync["session_stats"]["total_alerts"], 0)
+            finally:
+                cs.ALERTS_CSV_PATH = orig_csv
+                cs.state.tracker.alerts = orig_alerts
+                cs.state.tracker.active_trading_day = orig_tday
+                cs.state.tracker.next_id = orig_next_id
+
     def test_4_fastapi_endpoints_py_compile_and_js_syntax(self):
         from fastapi.testclient import TestClient
 

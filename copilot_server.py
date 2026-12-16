@@ -137,6 +137,16 @@ def safe_float(val: Any, default: float = 0.0) -> float:
         return default
 
 
+def get_current_trading_day_et(now_et: pd.Timestamp | None = None) -> str:
+    r"""Return CME Globex trading day (YYYY-MM-DD) using 18:00 ET rollover."""
+    ts = pd.Timestamp.now(tz="America/New_York") if now_et is None else pd.Timestamp(now_et)
+    if ts.tzinfo is None:
+        ts = ts.tz_localize("America/New_York")
+    else:
+        ts = ts.tz_convert("America/New_York")
+    return (ts + pd.Timedelta(hours=6)).strftime("%Y-%m-%d")
+
+
 class AlertTracker:
     r"""
     Tracks active and completed alerts bar-by-bar using conservative
@@ -160,6 +170,26 @@ class AlertTracker:
         self.snapshots: dict[int, dict[str, float]] = {}
         self.active_trading_day: str = ""
 
+    def prune_to_trading_day(self, cur_tday: str) -> bool:
+        r"""
+        Ensure tracked LIVE alerts belong strictly to `cur_tday`.
+        Returns True if stale prior-day alerts were cleared.
+        """
+        tday = str(cur_tday or "").strip()
+        if not tday:
+            return False
+        has_stale = bool(
+            (self.active_trading_day and self.active_trading_day != tday)
+            or any(str(a.get("trading_day", "") or "") not in ("", tday) for a in self.alerts)
+        )
+        if has_stale:
+            self.reset()
+            self.active_trading_day = tday
+            return True
+        if not self.active_trading_day:
+            self.active_trading_day = tday
+        return False
+
     def register(self, alert: dict[str, Any], feature_snapshot: dict[str, float] | None = None) -> dict[str, Any]:
         tday = str(alert.get("trading_day", "") or "")
         if tday and not self.active_trading_day:
@@ -180,6 +210,10 @@ class AlertTracker:
             "exit_time_et": None,
             "net_r": 0.0,
             "net_pts": 0.0,
+            "mfe_pts": 0.0,
+            "mae_pts": 0.0,
+            "mfe_r": 0.0,
+            "mae_r": 0.0,
             "tp1_px": tp1_px,
             "tp1_hit": False,
             "tp1_time_et": None,
@@ -199,6 +233,202 @@ class AlertTracker:
         self.next_id += 1
         self.alerts.append(record)
         return record
+
+    @staticmethod
+    def _update_excursion(
+        a: dict[str, Any],
+        high_px: float,
+        low_px: float,
+        stop_dist: float,
+        sl_hit: bool,
+        tp_hit: bool,
+    ) -> None:
+        r"""Track cumulative MFE / MAE in points and R multiples (clamped at exit barrier)."""
+        entry_px = float(a["entry_px"])
+        stop_px = float(a["stop_px"])
+        tgt_px = float(a["tgt_px"])
+        if a["side"] == "LONG":
+            raw_fav = max(0.0, high_px - entry_px)
+            raw_adv = max(0.0, entry_px - low_px)
+            max_stop_pts = max(0.0, entry_px - stop_px)
+            max_tgt_pts = max(0.0, tgt_px - entry_px)
+        else:
+            raw_fav = max(0.0, entry_px - low_px)
+            raw_adv = max(0.0, high_px - entry_px)
+            max_stop_pts = max(0.0, stop_px - entry_px)
+            max_tgt_pts = max(0.0, entry_px - tgt_px)
+
+        prev_mfe = float(a.get("mfe_pts", 0.0))
+        prev_mae = float(a.get("mae_pts", 0.0))
+        if sl_hit:
+            new_mae = max(prev_mae, max_stop_pts)
+            new_mfe = prev_mfe
+        elif tp_hit:
+            new_mfe = max(prev_mfe, max_tgt_pts)
+            new_mae = max(prev_mae, min(raw_adv, max_stop_pts))
+        else:
+            new_mfe = max(prev_mfe, raw_fav)
+            new_mae = max(prev_mae, raw_adv)
+
+        a["mfe_pts"] = round(new_mfe, 2)
+        a["mae_pts"] = round(new_mae, 2)
+        a["mfe_r"] = round(new_mfe / stop_dist, 2)
+        a["mae_r"] = round(new_mae / stop_dist, 2)
+
+    @staticmethod
+    def _update_tp1_runner(
+        a: dict[str, Any],
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        time_str: str,
+        sl_hit: bool,
+        tp_hit: bool,
+        is_timeout: bool,
+        mtm_r: float,
+        friction_r: float,
+        reward_r: float,
+    ) -> None:
+        r"""Advisory TP1 (+1.0R) 50% scale-out + breakeven runner accounting."""
+        tp1_px = a.get("tp1_px")
+        if tp1_px is None:
+            a["mgmt_net_r"] = a["net_r"]
+            return
+
+        was_tp1_hit = bool(a.get("tp1_hit"))
+        if not was_tp1_hit:
+            if sl_hit:
+                # Conservative tie-break: same-bar SL + TP1/TP resolves as SL HIT
+                a["runner_status"] = "SL HIT"
+                a["runner_exit_px"] = a["stop_px"]
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = a["net_r"]
+            elif tp_hit:
+                a["tp1_hit"] = True
+                a["tp1_time_et"] = time_str
+                a["runner_status"] = "TP HIT"
+                a["runner_exit_px"] = a["tgt_px"]
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
+            else:
+                tp1_touched = (low_px <= tp1_px) if a["side"] == "SHORT" else (high_px >= tp1_px)
+                if tp1_touched:
+                    a["tp1_hit"] = True
+                    a["tp1_time_et"] = time_str
+                    if is_timeout:
+                        a["runner_status"] = "TIMEOUT"
+                        a["runner_exit_px"] = round_tick(close_px)
+                        a["runner_exit_time_et"] = time_str
+                    a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+                else:
+                    if is_timeout:
+                        a["runner_status"] = "TIMEOUT"
+                        a["runner_exit_px"] = round_tick(close_px)
+                        a["runner_exit_time_et"] = time_str
+                    a["mgmt_net_r"] = a["net_r"]
+        elif a.get("runner_status") == "OPEN":
+            # Runner stop sits at breakeven (entry_px) after prior-bar TP1 touch
+            be_hit = (high_px >= a["entry_px"]) if a["side"] == "SHORT" else (low_px <= a["entry_px"])
+            if be_hit:
+                # Conservative tie-break: BE stop takes priority over final TP on same bar
+                a["runner_status"] = "BE HIT"
+                a["runner_exit_px"] = a["entry_px"]
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (0.0 - friction_r), 3)
+            elif tp_hit:
+                a["runner_status"] = "TP HIT"
+                a["runner_exit_px"] = a["tgt_px"]
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
+            elif is_timeout:
+                a["runner_status"] = "TIMEOUT"
+                a["runner_exit_px"] = round_tick(close_px)
+                a["runner_exit_time_et"] = time_str
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+            else:
+                a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
+
+    def update_on_1s_bar(
+        self,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        time_str: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        r"""
+        Real-time 1-second intrabar check for all OPEN alerts (without advancing
+        1-minute `bars_elapsed` or timeout counters).
+        Returns `(milestone_updates, tick_updates)`:
+          - `milestone_updates`: alerts that just resolved (`SL HIT` / `TP HIT`)
+            or crossed `tp1_hit` / `BE HIT` (broadcast to UI + NT8 overlay).
+          - `tick_updates`: still-OPEN alerts with updated live P&L / MAE / MFE
+            (broadcast to browser dashboard only, avoiding NT8 redraw churn).
+        """
+        milestones: list[dict[str, Any]] = []
+        ticks: list[dict[str, Any]] = []
+        for a in self.alerts:
+            if a["status"] != "OPEN":
+                continue
+
+            stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
+            friction_r = self.slippage_pts / stop_dist
+            reward_r = a["target_atr"] / a["stop_atr"]
+
+            if a["side"] == "LONG":
+                sl_hit = low_px <= a["stop_px"]
+                tp_hit = high_px >= a["tgt_px"]
+                mtm_r = (close_px - a["entry_px"]) / stop_dist
+            else:
+                sl_hit = high_px >= a["stop_px"]
+                tp_hit = low_px <= a["tgt_px"]
+                mtm_r = (a["entry_px"] - close_px) / stop_dist
+
+            prev_tp1 = bool(a.get("tp1_hit"))
+            prev_runner = a.get("runner_status")
+            self._update_excursion(a, high_px, low_px, stop_dist, sl_hit, tp_hit)
+
+            resolved_now = False
+            if sl_hit:
+                a["status"] = "SL HIT"
+                a["exit_px"] = a["stop_px"]
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(-1.0 - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+                resolved_now = True
+            elif tp_hit:
+                a["status"] = "TP HIT"
+                a["exit_px"] = a["tgt_px"]
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(reward_r - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+                resolved_now = True
+            else:
+                a["net_r"] = round(mtm_r - friction_r, 3)
+                raw_pts = (close_px - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - close_px)
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+
+            self._update_tp1_runner(
+                a, high_px, low_px, close_px, time_str,
+                sl_hit=sl_hit, tp_hit=tp_hit, is_timeout=False,
+                mtm_r=mtm_r, friction_r=friction_r, reward_r=reward_r,
+            )
+
+            if resolved_now:
+                self._handle_resolved(a)
+
+            milestone_changed = (
+                resolved_now
+                or (bool(a.get("tp1_hit")) != prev_tp1)
+                or (a.get("runner_status") != prev_runner)
+            )
+            if milestone_changed:
+                milestones.append(dict(a))
+            else:
+                ticks.append(dict(a))
+
+        return milestones, ticks
 
     def update_on_bar(self, high_px: float, low_px: float, close_px: float, time_str: str) -> list[dict[str, Any]]:
         r"""
@@ -224,7 +454,10 @@ class AlertTracker:
                 tp_hit = low_px <= a["tgt_px"]
                 mtm_r = (a["entry_px"] - close_px) / stop_dist
 
+            self._update_excursion(a, high_px, low_px, stop_dist, sl_hit, tp_hit)
+
             resolved_now = False
+            is_timeout = False
             # Conservative tie-break: same-bar SL + TP touch counts as SL HIT
             if sl_hit:
                 a["status"] = "SL HIT"
@@ -250,6 +483,7 @@ class AlertTracker:
                 raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
                 a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
+                is_timeout = True
             else:
                 # Still open: track live floating R and floating points (net of friction)
                 a["net_r"] = round(mtm_r - friction_r, 3)
@@ -268,67 +502,14 @@ class AlertTracker:
                         a["early_cut_warn"] = True
                         a["early_cut_px"] = round_tick(close_px)
 
+            self._update_tp1_runner(
+                a, high_px, low_px, close_px, time_str,
+                sl_hit=sl_hit, tp_hit=tp_hit, is_timeout=is_timeout,
+                mtm_r=mtm_r, friction_r=friction_r, reward_r=reward_r,
+            )
+
             if resolved_now:
                 self._handle_resolved(a)
-
-            # Advisory TP1 (+1.0R) 50% scale-out + breakeven runner accounting
-            # (strictly separate from official SL/TP accounting above)
-            tp1_px = a.get("tp1_px")
-            if tp1_px is None:
-                a["mgmt_net_r"] = a["net_r"]
-            else:
-                was_tp1_hit = bool(a.get("tp1_hit"))
-                if not was_tp1_hit:
-                    if sl_hit:
-                        # Conservative tie-break: same-bar SL + TP1/TP resolves as SL HIT
-                        a["runner_status"] = "SL HIT"
-                        a["runner_exit_px"] = a["stop_px"]
-                        a["runner_exit_time_et"] = time_str
-                        a["mgmt_net_r"] = a["net_r"]
-                    elif tp_hit:
-                        a["tp1_hit"] = True
-                        a["tp1_time_et"] = time_str
-                        a["runner_status"] = "TP HIT"
-                        a["runner_exit_px"] = a["tgt_px"]
-                        a["runner_exit_time_et"] = time_str
-                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
-                    else:
-                        tp1_touched = (low_px <= tp1_px) if a["side"] == "SHORT" else (high_px >= tp1_px)
-                        if tp1_touched:
-                            a["tp1_hit"] = True
-                            a["tp1_time_et"] = time_str
-                            if a["bars_elapsed"] >= a["horizon_bars"]:
-                                a["runner_status"] = "TIMEOUT"
-                                a["runner_exit_px"] = round_tick(close_px)
-                                a["runner_exit_time_et"] = time_str
-                            a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
-                        else:
-                            if a["bars_elapsed"] >= a["horizon_bars"]:
-                                a["runner_status"] = "TIMEOUT"
-                                a["runner_exit_px"] = round_tick(close_px)
-                                a["runner_exit_time_et"] = time_str
-                            a["mgmt_net_r"] = a["net_r"]
-                elif a.get("runner_status") == "OPEN":
-                    # Runner stop sits at breakeven (entry_px) after prior-bar TP1 touch
-                    be_hit = (high_px >= a["entry_px"]) if a["side"] == "SHORT" else (low_px <= a["entry_px"])
-                    if be_hit:
-                        # Conservative tie-break: BE stop takes priority over final TP on same bar
-                        a["runner_status"] = "BE HIT"
-                        a["runner_exit_px"] = a["entry_px"]
-                        a["runner_exit_time_et"] = time_str
-                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (0.0 - friction_r), 3)
-                    elif tp_hit:
-                        a["runner_status"] = "TP HIT"
-                        a["runner_exit_px"] = a["tgt_px"]
-                        a["runner_exit_time_et"] = time_str
-                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (reward_r - friction_r), 3)
-                    elif a["bars_elapsed"] >= a["horizon_bars"]:
-                        a["runner_status"] = "TIMEOUT"
-                        a["runner_exit_px"] = round_tick(close_px)
-                        a["runner_exit_time_et"] = time_str
-                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
-                    else:
-                        a["mgmt_net_r"] = round(0.5 * (1.0 - friction_r) + 0.5 * (mtm_r - friction_r), 3)
 
             updated.append(dict(a))
         return updated
@@ -346,6 +527,7 @@ class AlertTracker:
                 if a["side"] == "LONG"
                 else (a["entry_px"] - close_px) / stop_dist
             )
+            self._update_excursion(a, close_px, close_px, stop_dist, sl_hit=False, tp_hit=False)
             a["status"] = "EOD"
             a["exit_px"] = round_tick(close_px)
             a["exit_time_et"] = time_str
@@ -399,8 +581,8 @@ class AlertTracker:
         cols = [
             "trading_day", "time_et", "spec_key", "specialist", "side", "tier",
             "grade", "pct_rank", "entry_px", "stop_px", "tgt_px", "status",
-            "exit_px", "exit_time_et", "net_r", "net_pts", "atr_14", "regime",
-            "sizing_label", "sizing_qty", "actual_risk_usd",
+            "exit_px", "exit_time_et", "net_r", "net_pts", "mfe_pts", "mae_pts",
+            "atr_14", "regime", "sizing_label", "sizing_qty", "actual_risk_usd",
         ]
         # Atomically migrate legacy CSV headers on first write without losing rows
         if ALERTS_CSV_PATH.exists():
@@ -591,10 +773,10 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     cur_tday = str(row.get("trading_day", "") or "")
     in_window, window_label = get_window_status(ts_et)
 
-    # Reset tracker automatically only when rolling over to a new trading day in LIVE mode
-    if mode == "LIVE_NT8" and cur_tday and state.tracker.active_trading_day and cur_tday != state.tracker.active_trading_day:
-        state.tracker.reset()
-        state.tracker.active_trading_day = cur_tday
+    # Reset tracker automatically when rolling over to a new trading day in LIVE mode
+    session_reset = False
+    if mode == "LIVE_NT8" and cur_tday:
+        session_reset = state.tracker.prune_to_trading_day(cur_tday)
 
     close_px = safe_float(row["close"])
     high_px = safe_float(row.get("high", close_px), close_px)
@@ -763,6 +945,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         "type": "bar_update",
         "mode": mode,
         "trading_day": cur_tday,
+        "session_reset": session_reset,
         "time_et": ts_et.strftime("%Y-%m-%d %H:%M:%S ET"),
         "hhmm": ts_et.strftime("%H:%M"),
         "in_window": in_window,
@@ -1147,10 +1330,26 @@ async def websocket_ui(ws: WebSocket):
         "replay_running": state.replay_running,
         "risk_config": state.risk_config,
     })
-    # Immediately hydrate newly connected browser tabs & NT8 overlays with active session state
-    if state.tracker.alerts:
+    # Immediately hydrate newly connected browser tabs & NT8 overlays with today's active session state
+    today_et = get_current_trading_day_et()
+    is_stale_live = (
+        not state.replay_running
+        and bool(state.tracker.alerts)
+        and state.tracker.alerts[-1].get("mode") == "LIVE_NT8"
+        and bool(state.tracker.active_trading_day)
+        and state.tracker.active_trading_day != today_et
+    )
+    if is_stale_live:
         await ws.send_json({
             "type": "session_sync",
+            "trading_day": today_et,
+            "alerts": [],
+            "session_stats": AlertTracker().get_session_stats(),
+        })
+    elif state.tracker.alerts:
+        await ws.send_json({
+            "type": "session_sync",
+            "trading_day": state.tracker.active_trading_day or today_et,
             "alerts": [dict(a) for a in state.tracker.alerts],
             "session_stats": state.tracker.get_session_stats(),
         })
@@ -1182,6 +1381,16 @@ async def websocket_nt8(ws: WebSocket):
 
             if mtype == "warmup_batch":
                 counts = state.live_engine.ingest_warmup(msg.get("bars", []))
+                nq_buf = state.live_engine.buffers.get("NQ")
+                if nq_buf:
+                    latest_tday = get_current_trading_day_et(nq_buf[-1]["bar_end_et"])
+                    if state.tracker.prune_to_trading_day(latest_tday):
+                        await state.broadcast({
+                            "type": "session_sync",
+                            "trading_day": latest_tday,
+                            "alerts": [],
+                            "session_stats": state.tracker.get_session_stats(),
+                        })
                 await state.broadcast({
                     "type": "status",
                     "message": f"NT8 warmed up: NQ={counts['NQ']}, ES={counts['ES']}, YM={counts['YM']} bars. Live scoring active.",
@@ -1194,16 +1403,44 @@ async def websocket_nt8(ws: WebSocket):
                     state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
                     payload = score_row(row_df, mode="LIVE_NT8")
                     state.last_live_payload = payload
+                    if payload.get("session_reset"):
+                        await state.broadcast({
+                            "type": "session_sync",
+                            "trading_day": payload.get("trading_day", ""),
+                            "alerts": [],
+                            "session_stats": state.tracker.get_session_stats(),
+                        })
                     await state.broadcast(payload)
                     asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
 
             elif mtype == "live_1s_bar":
+                bar_1s = msg["bar"]
+                milestone_updates: list[dict[str, Any]] = []
+                tick_updates: list[dict[str, Any]] = []
+                if "sec_end_utc" in bar_1s:
+                    ts_1s_et = pd.to_datetime(bar_1s["sec_end_utc"], utc=True).tz_convert("America/New_York")
+                    tday_1s = get_current_trading_day_et(ts_1s_et)
+                    if state.tracker.prune_to_trading_day(tday_1s):
+                        await state.broadcast({
+                            "type": "session_sync",
+                            "trading_day": tday_1s,
+                            "alerts": [],
+                            "session_stats": state.tracker.get_session_stats(),
+                        })
+                    c_1s = safe_float(bar_1s.get("c"))
+                    h_1s = safe_float(bar_1s.get("h", c_1s), c_1s)
+                    l_1s = safe_float(bar_1s.get("l", c_1s), c_1s)
+                    if c_1s > 0.0:
+                        milestone_updates, tick_updates = state.tracker.update_on_1s_bar(
+                            h_1s, l_1s, c_1s, ts_1s_et.strftime("%H:%M:%S")
+                        )
+
                 fired_1s = []
                 in_wire_pause, _ = state.news_wire.is_paused()
                 if not in_wire_pause:
                     dom_reg = (state.last_live_payload or {}).get("regime", {}).get("dominant", "TREND DOWN")
                     fired_1s = state.engine_1s.on_1s_bar(
-                        msg["bar"],
+                        bar_1s,
                         state.news,
                         state.tracker,
                         state.feedback,
@@ -1219,10 +1456,23 @@ async def websocket_nt8(ws: WebSocket):
                         updated_specs[spec_st["key"]] = spec_st
                     p1s["specialists"] = updated_specs
                     p1s["alerts"] = [rec for rec, _ in fired_1s]
-                    p1s["alert_updates"] = []
+                    p1s["alert_updates"] = milestone_updates + tick_updates
+                    p1s["session_reset"] = False
                     p1s["session_stats"] = state.tracker.get_session_stats()
                     state.last_bar_payload = p1s
                     await state.broadcast(p1s)
+                else:
+                    if milestone_updates:
+                        await state.broadcast({
+                            "type": "alert_updates_only",
+                            "alert_updates": milestone_updates,
+                            "session_stats": state.tracker.get_session_stats(),
+                        })
+                    if tick_updates:
+                        await state.broadcast({
+                            "type": "alert_tick_update",
+                            "alert_updates": tick_updates,
+                        })
 
     except WebSocketDisconnect:
         state.nt8_connected = False

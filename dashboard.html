@@ -238,6 +238,9 @@
     .tp1-sub { font-size: 10.5px; color: #7ce8d2; margin-top: 2px; font-weight: 600; }
     .tp1-sub.hit { color: #7ee787; }
     .mgmt-sub { font-size: 10.5px; margin-top: 2px; }
+    .exc-sub { font-size: 10px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+    .exc-mfe { color: #7ee787; }
+    .exc-mae { color: #ffa198; }
 
     /* Agent Cards: 3 per row, wrapping */
     .grid-specs {
@@ -440,6 +443,7 @@
     const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
 	const warnedEarlyCut = new Set();
 	const warnedTp1Hit = new Set();
+    let activeTradingDay = "";
 
     let wireItems = [];
     let wirePauseState = { auto_pause_enabled: true, paused: false, remaining_sec: 0, headline: "" };
@@ -510,16 +514,21 @@
       document.getElementById("statusLine").textContent = `Loaded ${data.days.length} Lockbox days. Pick a day and click Replay.`;
     }
 
-    async function startReplay() {
-      const day = document.getElementById("daySelect").value;
-      if (!day) { alert("Click 'Load Replay Days' and select a day first."); return; }
-      const speed = document.getElementById("speedSelect").value;
+    function clearAlertLogUI() {
       document.getElementById("alertBody").innerHTML = "";
       alertFeedbackMap.clear();
       editingFeedbackIds.clear();
       warnedEarlyCut.clear();
       warnedTp1Hit.clear();
       updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0, live_net_pts: 0, mgmt_net_r: 0 });
+    }
+
+    async function startReplay() {
+      const day = document.getElementById("daySelect").value;
+      if (!day) { alert("Click 'Load Replay Days' and select a day first."); return; }
+      const speed = document.getElementById("speedSelect").value;
+      activeTradingDay = day;
+      clearAlertLogUI();
       await fetch(`/api/replay/start?day=${encodeURIComponent(day)}&speed=${speed}`, { method: "POST" });
     }
 
@@ -564,6 +573,12 @@
         const col = val >= 0 ? "#7ee787" : "#ffa198";
         mainHtml = `<span style="color:${col}; font-weight:700;">${txt}</span>`;
       }
+      const mfePts = Number(a.mfe_pts || 0);
+      const maePts = Number(a.mae_pts || 0);
+      const mfeR = Number(a.mfe_r || 0);
+      const maeR = Number(a.mae_r || 0);
+      const excTip = `MFE: +${mfePts.toFixed(2)} pts (+${mfeR.toFixed(2)}R) | MAE: -${maePts.toFixed(2)} pts (-${maeR.toFixed(2)}R)`;
+      mainHtml += `<div class="exc-sub" title="${escapeHtml(excTip)}"><span class="exc-mfe">MFE +${mfePts.toFixed(1)}p</span> · <span class="exc-mae">MAE -${maePts.toFixed(1)}p</span></div>`;
       if (a.tp1_px !== null && a.tp1_px !== undefined) {
         const mv = Number(a.mgmt_net_r ?? val);
         const ms = mv >= 0 ? "+" : "";
@@ -1201,19 +1216,19 @@
           return;
         }
 		if (msg.type === "session_sync") {
-          document.getElementById("alertBody").innerHTML = "";
-          alertFeedbackMap.clear();
-          editingFeedbackIds.clear();
-          warnedEarlyCut.clear();
-          warnedTp1Hit.clear();
-          if (msg.alerts && msg.alerts.length > 0) {
-            msg.alerts.forEach(a => {
+          clearAlertLogUI();
+          if (msg.trading_day) activeTradingDay = msg.trading_day;
+          const syncAlerts = Array.isArray(msg.alerts)
+            ? msg.alerts.filter(a => !activeTradingDay || !a.trading_day || a.trading_day === activeTradingDay)
+            : [];
+          if (syncAlerts.length > 0) {
+            syncAlerts.forEach(a => {
               if (a.early_cut_warn) warnedEarlyCut.add(a.id);
               if (a.tp1_hit) warnedTp1Hit.add(a.id);
             });
             const wasMuted = muted;
             muted = true; // don't replay chimes for historical alerts
-            appendAlerts(msg.alerts);
+            appendAlerts(syncAlerts);
             muted = wasMuted;
           }
           if (msg.session_stats) updateSessionStats(msg.session_stats);
@@ -1234,7 +1249,18 @@
           if (msg.session_stats) updateSessionStats(msg.session_stats);
           return;
         }
+        if (msg.type === "alert_tick_update") {
+          if (msg.alert_updates) applyAlertUpdates(msg.alert_updates);
+          return;
+        }
         if (msg.type === "bar_update") {
+          if (
+            msg.session_reset ||
+            (msg.mode === "LIVE_NT8" && activeTradingDay && msg.trading_day && msg.trading_day !== activeTradingDay)
+          ) {
+            clearAlertLogUI();
+          }
+          if (msg.trading_day) activeTradingDay = msg.trading_day;
           document.getElementById("clockBadge").textContent = msg.time_et;
           const wb = document.getElementById("windowBadge");
           wb.textContent = msg.window_label;
