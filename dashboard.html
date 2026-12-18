@@ -200,6 +200,72 @@
     th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #21262d; white-space: nowrap; }
     th { color: var(--muted); font-size: 11px; text-transform: uppercase; position: sticky; top: 0; background: var(--card); z-index: 1; }
     .log-wrap { max-height: 300px; overflow-y: auto; }
+    .card.has-open-long {
+      border-color: #3fb950;
+      box-shadow: 0 0 18px rgba(63, 185, 80, 0.32), inset 4px 0 0 #3fb950;
+    }
+    .card.has-open-short {
+      border-color: #ff5a52;
+      box-shadow: 0 0 18px rgba(255, 90, 82, 0.32), inset 4px 0 0 #ff5a52;
+    }
+    tr.alert-row-closed, tr.rationale-row.alert-rat-closed {
+      opacity: 0.76; transition: opacity 0.15s ease;
+    }
+    tr.alert-row-closed:hover, tr.rationale-row.alert-rat-closed:hover {
+      opacity: 1;
+    }
+    tr.alert-row-open td { font-weight: 600; }
+    tr.alert-row-open.open-long td {
+      background: linear-gradient(90deg, rgba(46, 160, 67, 0.30) 0%, rgba(46, 160, 67, 0.16) 100%);
+      border-top: 2px solid #3fb950;
+    }
+    tr.alert-row-open.open-long td:first-child { border-left: 6px solid #3fb950; }
+    tr.rationale-row.alert-rat-open.open-long td {
+      background: rgba(46, 160, 67, 0.11) !important;
+      border-left: 6px solid #3fb950 !important;
+      border-bottom: 2px solid #3fb950;
+    }
+    tr.alert-row-open.open-short td {
+      background: linear-gradient(90deg, rgba(248, 81, 73, 0.30) 0%, rgba(248, 81, 73, 0.16) 100%);
+      border-top: 2px solid #ff5a52;
+    }
+    tr.alert-row-open.open-short td:first-child { border-left: 6px solid #ff5a52; }
+    tr.rationale-row.alert-rat-open.open-short td {
+      background: rgba(248, 81, 73, 0.11) !important;
+      border-left: 6px solid #ff5a52 !important;
+      border-bottom: 2px solid #ff5a52;
+    }
+    tr.alert-row-open.open-shadow td {
+      background: linear-gradient(90deg, rgba(88, 166, 255, 0.20) 0%, rgba(88, 166, 255, 0.08) 100%);
+      border-top: 1px solid #58a6ff;
+    }
+    tr.alert-row-open.open-shadow td:first-child { border-left: 5px solid #58a6ff; }
+    tr.rationale-row.alert-rat-open.open-shadow td {
+      background: rgba(88, 166, 255, 0.07) !important;
+      border-left: 5px solid #58a6ff !important;
+      border-bottom: 1px solid #58a6ff;
+    }
+    @keyframes livePulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+    @keyframes arrivalFlashLong {
+      0% { box-shadow: inset 0 0 0 999px rgba(63, 185, 80, 0.42); }
+      100% { box-shadow: inset 0 0 0 999px rgba(63, 185, 80, 0); }
+    }
+    @keyframes arrivalFlashShort {
+      0% { box-shadow: inset 0 0 0 999px rgba(255, 90, 82, 0.42); }
+      100% { box-shadow: inset 0 0 0 999px rgba(255, 90, 82, 0); }
+    }
+    tr.alert-flash-long td { animation: arrivalFlashLong 1.8s ease-out 2; }
+    tr.alert-flash-short td { animation: arrivalFlashShort 1.8s ease-out 2; }
+    .live-dot {
+      display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+      margin-right: 6px; vertical-align: middle; animation: livePulseDot 1.3s infinite;
+    }
+    .live-dot.long { background: #3fb950; box-shadow: 0 0 8px #3fb950; }
+    .live-dot.short { background: #ff5a52; box-shadow: 0 0 8px #ff5a52; }
+    .live-dot.shadow { background: #58a6ff; box-shadow: 0 0 6px #58a6ff; }
     .rationale-row td {
       background: #0d1117; padding: 5px 10px 8px 14px; font-size: 11.5px;
       color: var(--muted); white-space: normal; border-bottom: 1px solid #30363d;
@@ -406,7 +472,7 @@
         <div id="magnetsStrip" class="magnets-strip" style="display:none;"></div>
       </div>
 
-      <div class="card">
+      <div class="card" id="alertLogCard">
         <div class="log-header">
           <h3>Active Alert Log (Window-Filtered &amp; &gt;= p75 Threshold)</h3>
           <div class="stats-bar">
@@ -520,6 +586,8 @@
       editingFeedbackIds.clear();
       warnedEarlyCut.clear();
       warnedTp1Hit.clear();
+      openActionableAlerts.clear();
+      syncAlertLogCardGlow();
       updateSessionStats({ tp: 0, sl: 0, to: 0, open: 0, live_net_r: 0, live_net_pts: 0, mgmt_net_r: 0 });
     }
 
@@ -608,8 +676,11 @@
       const szTitle = a.sizing_info
         ? `Budget $${a.sizing_info.budget_usd} · Eff Stop ${a.sizing_info.eff_stop_pts} pts`
         : szLabel;
+      const liveDot = a.status === "OPEN"
+        ? `<span class="live-dot ${a.tier === 'SHADOW' ? 'shadow' : (a.side === 'LONG' ? 'long' : 'short')}" title="Active OPEN alert"></span>`
+        : "";
       return `
-        <td>${a.time_et}</td>
+        <td>${liveDot}${a.time_et}</td>
         <td><span class="badge ${a.grade === 'A+' ? 'green' : 'blue'}">${a.grade}</span></td>
         <td><span class="badge ${tierClass(a.tier)}">${a.tier}</span></td>
         <td><b>${a.specialist}</b>${scalpBadge}</td>
@@ -635,6 +706,41 @@
     ];
     const alertFeedbackMap = new Map();
     const editingFeedbackIds = new Set();
+    const openActionableAlerts = new Map(); // alertId -> side ("LONG" | "SHORT")
+
+    function syncAlertLogCardGlow() {
+      const card = document.getElementById("alertLogCard");
+      if (!card) return;
+      card.classList.remove("has-open-long", "has-open-short");
+      if (openActionableAlerts.size === 0) return;
+      // Highlight with the most recently opened actionable alert's side
+      let latestSide = null;
+      for (const side of openActionableAlerts.values()) latestSide = side;
+      if (latestSide === "LONG") card.classList.add("has-open-long");
+      else if (latestSide === "SHORT") card.classList.add("has-open-short");
+    }
+
+    function applyAlertRowClasses(trMain, trRat, a, isNewArrival = false) {
+      const isOpen = a.status === "OPEN";
+      const isShadow = a.tier === "SHADOW";
+      const openTone = isShadow ? "open-shadow" : (a.side === "LONG" ? "open-long" : "open-short");
+      if (trMain) {
+        trMain.className = isOpen ? `alert-row-open ${openTone}` : "alert-row-closed";
+        if (isOpen && isNewArrival && !isShadow) {
+          trMain.classList.add(a.side === "LONG" ? "alert-flash-long" : "alert-flash-short");
+        }
+      }
+      if (trRat) {
+        trRat.className = isOpen
+          ? `rationale-row alert-rat-open ${openTone}`
+          : "rationale-row alert-rat-closed";
+      }
+      if (!isShadow) {
+        if (isOpen) openActionableAlerts.set(a.id, a.side);
+        else openActionableAlerts.delete(a.id);
+        syncAlertLogCardGlow();
+      }
+    }
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -812,7 +918,7 @@
       }
     }
 
-    function appendAlerts(alerts) {
+    function appendAlerts(alerts, isSync = false) {
       const tbody = document.getElementById("alertBody");
       alerts.forEach(a => {
         if (a.tier !== "SHADOW") playChime(a.grade === "A+", a.side === "LONG");
@@ -822,8 +928,9 @@
 
         const trRat = document.createElement("tr");
         trRat.id = `alert-rat-${a.id}`;
-        trRat.className = "rationale-row";
         trRat.innerHTML = renderRationaleInner(a);
+
+        applyAlertRowClasses(trMain, trRat, a, !isSync);
 
         tbody.prepend(trRat);
         tbody.prepend(trMain);
@@ -841,7 +948,9 @@
           if (a.tier !== "SHADOW") playTp1Chime();
         }
         const tr = document.getElementById(`alert-row-${a.id}`);
+        const trRat = document.getElementById(`alert-rat-${a.id}`);
         if (tr) tr.innerHTML = renderAlertRowInner(a);
+        applyAlertRowClasses(tr, trRat, a, false);
       });
     }
 
@@ -1228,7 +1337,7 @@
             });
             const wasMuted = muted;
             muted = true; // don't replay chimes for historical alerts
-            appendAlerts(syncAlerts);
+            appendAlerts(syncAlerts, true);
             muted = wasMuted;
           }
           if (msg.session_stats) updateSessionStats(msg.session_stats);

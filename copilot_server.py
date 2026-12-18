@@ -56,6 +56,7 @@ from intraday_levels import (
 )
 from live_1s_engine import Live1sSpecialistEngine
 from live_feature_engine import LiveFeatureEngine
+from live_tape import LiveTapeRecorder
 from news_calendar import NewsCalendarManager
 from news_wire import BreakingNewsWire
 from optimize_fresh_breaks import score_model
@@ -104,6 +105,7 @@ SPECIALIST_META = {
 FEEDBACK_LOG_PATH = DATA_DIR / "feedback_episodes.jsonl"
 ALERTS_CSV_PATH = DATA_DIR / "live_alerts_log.csv"
 RISK_CONFIG_PATH = DATA_DIR / "risk_config.json"
+LIVE_TAPE_DIR = DATA_DIR / "live_tape"
 
 
 class FeedbackRequest(BaseModel):
@@ -642,6 +644,7 @@ class CopilotState:
         self.nt8_connected: bool = False
         self.live_engine = LiveFeatureEngine()
         self.engine_1s = Live1sSpecialistEngine(self.bundle, DATA_DIR / "NQ_1min_features.parquet")
+        self.tape = LiveTapeRecorder(LIVE_TAPE_DIR)
         self.last_live_payload: dict[str, Any] | None = None
         self.last_bar_payload: dict[str, Any] | None = None
         self.news = NewsCalendarManager(DATA_DIR / "ff_calendar_cache.json")
@@ -801,6 +804,9 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     row_df["prob_trend_up"] = p_up
     row_df["prob_trend_down"] = p_down
 
+    reg_labels = ["CHOP", "TREND UP", "TREND DOWN"]
+    dominant_regime = reg_labels[int(np.argmax(reg_probs))]
+
     if mode == "LIVE_NT8":
         snap = {
             f: (safe_float(row_df.iloc[0].get(f, np.nan), np.nan))
@@ -808,9 +814,16 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         }
         snap = {k: (v if np.isfinite(v) else None) for k, v in snap.items()}
         state.feature_history.append({"bar_end_et": ts_et, "features": snap})
-
-    reg_labels = ["CHOP", "TREND UP", "TREND DOWN"]
-    dominant_regime = reg_labels[int(np.argmax(reg_probs))]
+        state.tape.record_1m_features(
+            ts_et,
+            snap,
+            {
+                "dominant": dominant_regime,
+                "p_chop": round(p_chop * 100, 1),
+                "p_trend_up": round(p_up * 100, 1),
+                "p_trend_down": round(p_down * 100, 1),
+            },
+        )
 
     # Step 3: Score all 3 verified Specialists & register new alerts
     spec_results = {}
@@ -1398,6 +1411,7 @@ async def websocket_nt8(ws: WebSocket):
                 })
 
             elif mtype == "live_bar":
+                state.tape.record_1m_bar(msg["bar"])
                 row_df = state.live_engine.ingest_live_bar(msg["bar"])
                 if row_df is not None:
                     state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
@@ -1415,6 +1429,7 @@ async def websocket_nt8(ws: WebSocket):
 
             elif mtype == "live_1s_bar":
                 bar_1s = msg["bar"]
+                state.tape.record_1s_bar(bar_1s)
                 milestone_updates: list[dict[str, Any]] = []
                 tick_updates: list[dict[str, Any]] = []
                 if "sec_end_utc" in bar_1s:

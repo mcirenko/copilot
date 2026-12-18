@@ -49,7 +49,8 @@ VOICE_PROMPT = (
     "EMA 9, EMA 20, EMA 40, SMA 54, bear stacked, bull stacked, RSI, RSI 40, RSI 60, "
     "RSI divergence, Daily ATR, expected move, prior day high, prior week high, "
     "1-minute, 2-minute, 5-minute, ATR, delta divergence, order flow, "
-    "absorption, sweep, fakeout, breakout, pullback, Camarilla, stop loss, take profit."
+    "absorption, sweep, fakeout, breakout, pullback, Camarilla, stop loss, take profit. "
+    "Timestamps in 24-hour ET format: 06:30, 09:30, 10:05, 10:06, 11:18, 11:44, 13:36, 13:46, 14:09."
 )
 
 SETUP_AND_TRADE_TAGS = [
@@ -77,9 +78,65 @@ def _register_cuda_dlls() -> None:
         pass
 
 
+_TIME_UNIT_BLOCK = r"(?!\s*(?:points?|pts?|atr|sigma|%|percent|dollars?|usd|bars?|contracts?|shares?|ema|sma|rsi|vwap|mnq|nq|es|ym)\b)"
+_TIME_CUE_PREFIX = r"(\b(?:at|around|about|by|before|after|since|until|from|to|then|bar|candle)\s+)"
+
+
+def _normalize_spoken_timestamps(text: str) -> str:
+    r"""
+    Normalize common Whisper spoken-clock artifacts into `HH:MM`:
+      - '10 0 5', '10 oh 5', '9 0 6' -> '10:05', '09:06'
+      - 'at 1409', 'closed at 1346', 'at 930' -> 'at 14:09', 'closed at 13:46', 'at 09:30'
+      - 'at 14 09', 'then 13 46' -> 'at 14:09', 'then 13:46'
+    Strictly avoids altering NQ prices (26500), calendar years (2026), or unit values.
+    """
+    out = text
+
+    # 1. Spaced single-digit minute with explicit zero/'oh': '10 0 5', '9 oh 6' -> '10:05', '09:06'
+    out = re.sub(
+        r"(?<![\d.,$])(0?[6-9]|1[0-9]|2[0-3])\s+(?:0|oh|o)\s+([0-9])(?![\d.,])" + _TIME_UNIT_BLOCK,
+        lambda m: f"{int(m.group(1)):02d}:0{m.group(2)}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 2. Context-cued 4-digit HHMM (excluding years 19xx/20xx unless explicitly trading hours 00-18/21-23)
+    def _repl_4d(m: re.Match[str]) -> str:
+        prefix, hh_s, mm_s = m.group(1), m.group(2), m.group(3)
+        hh, mm = int(hh_s), int(mm_s)
+        if hh in (19, 20):
+            return m.group(0)
+        return f"{prefix}{hh:02d}:{mm:02d}"
+
+    out = re.sub(
+        _TIME_CUE_PREFIX + r"(?<![\d.,$])(0[0-9]|1[0-9]|2[0-3])([0-5][0-9])(?![\d.,])" + _TIME_UNIT_BLOCK,
+        _repl_4d,
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Context-cued 3-digit HMM for 06:00-09:59 (e.g., 'at 930' -> 'at 09:30')
+    out = re.sub(
+        _TIME_CUE_PREFIX + r"(?<![\d.,$])([6-9])([0-5][0-9])(?![\d.,])" + _TIME_UNIT_BLOCK,
+        lambda m: f"{m.group(1)}{int(m.group(2)):02d}:{m.group(3)}",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 4. Context-cued spaced two-part clock times (e.g., 'at 14 09', 'then 13 46' -> 'at 14:09', 'then 13:46')
+    out = re.sub(
+        _TIME_CUE_PREFIX + r"(?<![\d.,$])(0?[6-9]|1[0-6])\s+([0-5][0-9])(?![\d.,])" + _TIME_UNIT_BLOCK,
+        lambda m: f"{m.group(1)}{int(m.group(2)):02d}:{m.group(3)}",
+        out,
+        flags=re.IGNORECASE,
+    )
+    return out
+
+
 def _clean_transcript(text: str) -> str:
-    r"""Fix common trading homophones and strip trailing Whisper silence hallucinations."""
+    r"""Fix common trading homophones, spoken timestamps, and trailing Whisper silence hallucinations."""
     out = re.sub(r"\bbare[\s-]+stack(ed)?\b", r"bear stack\1", text, flags=re.IGNORECASE)
+    out = _normalize_spoken_timestamps(out)
     # Strip trailing repeated ellipsis/dots or repeated 'Thank you.' loops on tail silence
     out = re.sub(r"(?:\s*\.){3,}\s*$", "", out)
     out = re.sub(r"(?:\s*\bThank you\.?){2,}.*$", "", out, flags=re.IGNORECASE)
@@ -88,11 +145,11 @@ def _clean_transcript(text: str) -> str:
 
 def parse_spoken_anchor(transcript: str, ref_ts_et: pd.Timestamp, max_lookback_min: float = 360.0) -> tuple[pd.Timestamp, str]:
     r"""
-    Extract a spoken timestamp (supports '9:11', '9.11', '8 a.m.') and the first
-    mentioned timeframe ('1m', '2m', '5m'). Ignores AM/PM mishears by matching the
-    closest valid past bar within `max_lookback_min` of `ref_ts_et`.
+    Extract a spoken timestamp (supports '9:11', '9.11', '8 a.m.', 'at 1409', '10 0 5')
+    and the first mentioned timeframe ('1m', '2m', '5m'). Ignores AM/PM mishears by
+    matching the closest valid past bar within `max_lookback_min` of `ref_ts_et`.
     """
-    text = transcript.lower()
+    text = _normalize_spoken_timestamps(transcript).lower()
 
     # 1. Pick the FIRST mentioned timeframe in the transcript (matches primary bar)
     tf_patterns = [

@@ -6,6 +6,7 @@ data/*.jsonl
 data/ff_calendar_cache.json
 data/risk_config.json
 data/journal/
+data/live_tape/
 
 # Python & IDE artifacts
 __pycache__/
