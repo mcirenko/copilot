@@ -64,7 +64,7 @@ from intraday_levels import (
     is_pre_open_scalp,
 )
 from live_1s_engine import Live1sSpecialistEngine
-from live_feature_engine import LiveFeatureEngine
+from live_feature_engine import LiveFeatureEngine, build_feature_row_from_snapshots
 from live_tape import LiveTapeRecorder
 from news_calendar import NewsCalendarManager
 from news_wire import BreakingNewsWire
@@ -761,17 +761,38 @@ class AlertTracker:
             w.writerow(row)
 
 
+def _compute_live_1m_snapshot(
+    snaps: dict[str, list[dict[str, Any]]],
+    engine_1s: Live1sSpecialistEngine | None = None,
+) -> tuple[pd.DataFrame | None, dict[str, Any] | None]:
+    r"""
+    Thread-safe worker function run via `asyncio.to_thread()` off the event loop.
+    Computes the 1-minute feature row once and reuses the NQ base-indicator
+    DataFrame to build the 1-second engine's prior-1m context snapshot.
+    """
+    row_df, nq_base = build_feature_row_from_snapshots(
+        snaps["NQ"], snaps["ES"], snaps["YM"], return_nq_df=True
+    )
+    ctx_1s = None
+    if row_df is not None and engine_1s is not None:
+        ctx_1s = engine_1s.compute_1m_context_snapshot(
+            snaps["NQ"], row_df, nq_base_df=nq_base
+        )
+    return row_df, ctx_1s
+
+
 class LiveBarSyncCoordinator:
     r"""
-    Non-blocking async micro-barrier that eliminates the 1-bar ES/YM lag when
-    NQ's 1-minute bar arrives milliseconds ahead of ES and YM on `/ws/nt8`.
+    Non-blocking async micro-barrier + serialized off-loop feature worker.
 
-    - Fast path (0 ms): if ES & YM already closed the same minute, scores immediately.
-    - Micro-wait path: waits up to `max_wait_sec` (default 1.5s) while `/ws/nt8`
-      continues ingesting ES, YM, and 1s bars; flushes the instant both ES & YM
-      arrive for that minute.
-    - Thin-tape fallback: if ES or YM does not print within `max_wait_sec` (e.g.,
-      quiet pre-market), flushes automatically using backward `merge_asof`.
+    - Eliminates the 1-bar ES/YM lag when NQ's 1-minute bar arrives milliseconds
+      ahead of ES and YM on `/ws/nt8` (0 ms immediate path, up to `max_wait_sec`
+      micro-wait, automatic thin-tape fallback).
+    - Snapshots the 3 rolling bar buffers on the event loop and offloads the
+      heavy 9,000-row pandas/numpy feature rebuild + 1s context prep onto a
+      single FIFO background worker (`asyncio.to_thread`), so `/ws/nt8` returns
+      immediately to `ws.receive_text()` and 1-second bars never queue behind
+      minute-boundary rebuilds.
     """
 
     def __init__(
@@ -779,11 +800,60 @@ class LiveBarSyncCoordinator:
         live_engine: LiveFeatureEngine,
         on_flush_cb: Callable[[pd.DataFrame, dict[str, Any]], Awaitable[None]],
         max_wait_sec: float = ES_YM_SYNC_WAIT_SEC,
+        engine_1s: Live1sSpecialistEngine | None = None,
+        offload_to_thread: bool = True,
     ):
         self.live_engine = live_engine
         self.on_flush_cb = on_flush_cb
         self.max_wait_sec = float(max_wait_sec)
+        self.engine_1s = engine_1s
+        self.offload_to_thread = bool(offload_to_thread)
         self._pending: dict[str, Any] | None = None
+        self._work_queue: asyncio.Queue[tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]] | None = None
+        self._worker_task: asyncio.Task | None = None
+
+    def _ensure_worker(self) -> None:
+        if self._work_queue is None:
+            self._work_queue = asyncio.Queue()
+        if self._worker_task is None or self._worker_task.done():
+            self._worker_task = asyncio.create_task(self._worker_loop())
+
+    async def _worker_loop(self) -> None:
+        assert self._work_queue is not None
+        while True:
+            snaps, sync_meta = await self._work_queue.get()
+            try:
+                t0 = time.perf_counter()
+                row_df, ctx_1s = await asyncio.to_thread(
+                    _compute_live_1m_snapshot, snaps, self.engine_1s
+                )
+                sync_meta["compute_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+                if row_df is not None:
+                    if self.engine_1s is not None and ctx_1s is not None:
+                        self.engine_1s.apply_1m_context(ctx_1s)
+                    await self.on_flush_cb(row_df, sync_meta)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(f"[LiveBarSync ERROR] {exc!r}")
+            finally:
+                self._work_queue.task_done()
+
+    async def _dispatch_flush(self, sync_meta: dict[str, Any]) -> None:
+        snaps = self.live_engine.snapshot_buffers()
+        if not self.offload_to_thread:
+            t0 = time.perf_counter()
+            row_df, ctx_1s = _compute_live_1m_snapshot(snaps, self.engine_1s)
+            sync_meta["compute_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+            if row_df is not None:
+                if self.engine_1s is not None and ctx_1s is not None:
+                    self.engine_1s.apply_1m_context(ctx_1s)
+                await self.on_flush_cb(row_df, sync_meta)
+            return
+
+        self._ensure_worker()
+        assert self._work_queue is not None
+        self._work_queue.put_nowait((snaps, sync_meta))
 
     async def on_live_bar(self, bar: dict[str, Any]) -> None:
         sym_in = str(bar.get("symbol", "")).upper()
@@ -800,12 +870,9 @@ class LiveBarSyncCoordinator:
             if not self.live_engine.is_ready():
                 return
             if self.live_engine.has_symbol_bar_at("ES", ts_et) and self.live_engine.has_symbol_bar_at("YM", ts_et):
-                row_df = self.live_engine.build_latest_feature_row()
-                if row_df is not None:
-                    await self.on_flush_cb(
-                        row_df,
-                        {"sync_wait_ms": 0.0, "es_aligned": True, "ym_aligned": True, "reason": "immediate"},
-                    )
+                await self._dispatch_flush(
+                    {"sync_wait_ms": 0.0, "es_aligned": True, "ym_aligned": True, "reason": "immediate"}
+                )
                 return
             arrived = time.monotonic()
             task = asyncio.create_task(self._timeout_flush(ts_et))
@@ -841,9 +908,12 @@ class LiveBarSyncCoordinator:
             "ym_aligned": self.live_engine.has_symbol_bar_at("YM", target_ts),
             "reason": reason,
         }
-        row_df = self.live_engine.build_latest_feature_row()
-        if row_df is not None:
-            await self.on_flush_cb(row_df, sync_meta)
+        await self._dispatch_flush(sync_meta)
+
+    async def drain(self) -> None:
+        r"""Wait until all queued background 1m feature builds have completed."""
+        if self._work_queue is not None:
+            await self._work_queue.join()
 
     def cancel(self) -> None:
         pend = self._pending
@@ -852,6 +922,10 @@ class LiveBarSyncCoordinator:
             task = pend.get("task")
             if task is not None and not task.done():
                 task.cancel()
+        worker = self._worker_task
+        self._worker_task = None
+        if worker is not None and not worker.done():
+            worker.cancel()
 
 
 class CopilotState:
@@ -1692,7 +1766,6 @@ async def websocket_nt8(ws: WebSocket):
         "nt8_connected": True,
     })
     async def _flush_live_1m(row_df: pd.DataFrame, sync_meta: dict[str, Any]) -> None:
-        state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
         payload = score_row(row_df, mode="LIVE_NT8", sync_meta=sync_meta)
         state.last_live_payload = payload
         if payload.get("session_reset"):
@@ -1709,6 +1782,8 @@ async def websocket_nt8(ws: WebSocket):
         state.live_engine,
         on_flush_cb=_flush_live_1m,
         max_wait_sec=ES_YM_SYNC_WAIT_SEC,
+        engine_1s=state.engine_1s,
+        offload_to_thread=True,
     )
     try:
         while True:

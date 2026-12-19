@@ -231,11 +231,13 @@ class TestVoiceAndTape(unittest.TestCase):
             self.assertEqual(len(flushed), 0)  # Still waiting for YM
             await asyncio.sleep(0.02)
             await coord.on_live_bar(_make_bar("YM", ts40, 44080.0, 0.88))
+            await coord.drain()
             self.assertEqual(len(flushed), 1)
             df40, m40 = flushed[-1]
             self.assertEqual(m40["reason"], "aligned")
             self.assertTrue(m40["es_aligned"] and m40["ym_aligned"])
             self.assertLess(m40["sync_wait_ms"], 140.0)
+            self.assertGreaterEqual(m40["compute_ms"], 0.0)
             # Crucial: same-minute ES (+0.77) & YM (+0.88) attached — NOT stale -0.50!
             self.assertAlmostEqual(float(df40.iloc[0]["es_m_delta_ratio_1m"]), 0.77, places=6)
             self.assertAlmostEqual(float(df40.iloc[0]["ym_m_delta_ratio_1m"]), 0.88, places=6)
@@ -245,6 +247,7 @@ class TestVoiceAndTape(unittest.TestCase):
             await coord.on_live_bar(_make_bar("ES", ts41, 6011.0, 0.33))
             await coord.on_live_bar(_make_bar("YM", ts41, 44082.0, 0.44))
             await coord.on_live_bar(_make_bar("NQ", ts41, 25041.0, 0.25))
+            await coord.drain()
             self.assertEqual(len(flushed), 2)
             df41, m41 = flushed[-1]
             self.assertEqual(m41["reason"], "immediate")
@@ -256,6 +259,7 @@ class TestVoiceAndTape(unittest.TestCase):
             await coord.on_live_bar(_make_bar("NQ", ts42, 25042.0, 0.15))
             await coord.on_live_bar(_make_bar("ES", ts42, 6012.0, 0.55))
             await asyncio.sleep(0.22)
+            await coord.drain()
             self.assertEqual(len(flushed), 3)
             _, m42 = flushed[-1]
             self.assertEqual(m42["reason"], "timeout")
@@ -267,6 +271,7 @@ class TestVoiceAndTape(unittest.TestCase):
             ts44 = (t0 + pd.Timedelta(minutes=44)).strftime("%Y-%m-%dT%H:%M:%SZ")
             await coord.on_live_bar(_make_bar("NQ", ts43, 25043.0, 0.11))
             await coord.on_live_bar(_make_bar("NQ", ts44, 25044.0, 0.12))
+            await coord.drain()
             self.assertEqual(len(flushed), 4)
             df43, m43 = flushed[-1]
             self.assertEqual(m43["reason"], "next_nq_arrived")
@@ -387,6 +392,121 @@ class TestVoiceAndTape(unittest.TestCase):
         self.assertLess(eng_1s.ctx["atr_14"], 0.25)
         self.assertTrue(np.isfinite(eng_1s.ctx["ema_spread_1m_atr"]))
         self.assertTrue(np.isfinite(eng_1s.ctx["ema_spread_5m_atr"]))
+
+    def test_11_nonblocking_1m_offload_shared_nq_parity_and_ordering(self):
+        r"""Verify off-loop 1m worker does not block 1s ticks, preserves FIFO order, and matches shared-NQ 1s context bit-for-bit."""
+        import time
+        from unittest.mock import patch
+        import copilot_server as cs
+        from live_1s_engine import Live1sSpecialistEngine
+        from live_feature_engine import build_feature_row_from_snapshots
+
+        def _make_bar(sym: str, ts_utc: str, px: float) -> dict:
+            return {
+                "symbol": sym, "bar_end_utc": ts_utc,
+                "o": px, "h": px + 4.0, "l": px - 4.0, "c": px + 1.0, "v": 250,
+                "vol_1m": 250, "delta_1m": 25.0, "delta_ratio_1m": 0.10, "ntr_1m": 60,
+                "avg_sz_1m": 2.0, "large_ntr_1m": 2, "spread_mean_1m": 0.25, "spread_max_1m": 0.5,
+                "active_secs_1m": 55, "delta_1s_std": 2.0, "max_abs_delta_1s": 5.0,
+                "pos_delta_sec_ratio": 0.55, "dlt_ratio_5s": 0.1, "ntr_5s": 10,
+                "dlt_ratio_15s": 0.1, "ntr_15s": 20, "large_ntr_15s": 1, "spread_15s": 0.25,
+                "dlt_ratio_30s": 0.1, "ntr_30s": 30,
+            }
+
+        # 1. Shared-NQ context snapshot must match raw-bars context snapshot bit-for-bit
+        eng = LiveFeatureEngine()
+        t0 = pd.Timestamp("2026-12-21 14:00:00Z")
+        for i in range(60):
+            ts_s = (t0 + pd.Timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            eng.append_live_bar(_make_bar("NQ", ts_s, 25000.0 + i * 1.5))
+            eng.append_live_bar(_make_bar("ES", ts_s, 6000.0 + i * 0.25))
+            eng.append_live_bar(_make_bar("YM", ts_s, 44000.0 + i * 2.0))
+
+        snaps = eng.snapshot_buffers()
+        row_df, nq_base = build_feature_row_from_snapshots(snaps["NQ"], snaps["ES"], snaps["YM"], return_nq_df=True)
+        dummy_bundle = {
+            "config": {},
+            "specialists_1s": {
+                "short_ema9_pb_1s": {
+                    "title": "Test", "side": "SHORT", "tier": "LIVE", "note": "",
+                    "stop_atr": 1.0, "target_atr": 1.5, "thr_alert": 0.5, "thr_a_plus": 0.6,
+                    "features": ["atr_14"], "model": None,
+                }
+            },
+        }
+        eng_1s = Live1sSpecialistEngine(dummy_bundle)
+        ctx_raw = eng_1s.compute_1m_context_snapshot(snaps["NQ"], row_df, nq_base_df=None)
+        ctx_reused = eng_1s.compute_1m_context_snapshot(snaps["NQ"], row_df, nq_base_df=nq_base)
+        self.assertIsNotNone(ctx_raw)
+        self.assertIsNotNone(ctx_reused)
+        self.assertEqual(set(ctx_raw.keys()), set(ctx_reused.keys()))
+        for k, v_raw in ctx_raw.items():
+            v_new = ctx_reused[k]
+            if isinstance(v_raw, float):
+                if np.isnan(v_raw) and np.isnan(v_new):
+                    continue
+                self.assertLess(abs(v_raw - v_new), 1e-12, f"Mismatch on ctx[{k}]: {v_raw} vs {v_new}")
+            else:
+                self.assertEqual(v_raw, v_new, f"Mismatch on ctx[{k}]")
+
+        # 2. Verify non-blocking return & concurrent 1s ticks while slow 1m build runs off-loop + FIFO order
+        orig_compute = cs._compute_live_1m_snapshot
+
+        def _slow_compute(s, e1s):
+            time.sleep(0.12)
+            return orig_compute(s, e1s)
+
+        async def _run_nonblocking():
+            flushed_mins: list[int] = []
+            flushed_metas: list[dict] = []
+
+            async def _cb(rdf: pd.DataFrame, meta: dict):
+                flushed_mins.append(pd.Timestamp(rdf.iloc[0]["bar_end_et"]).minute)
+                flushed_metas.append(meta)
+
+            coord = cs.LiveBarSyncCoordinator(
+                eng, on_flush_cb=_cb, max_wait_sec=0.20, engine_1s=eng_1s, offload_to_thread=True
+            )
+
+            ticks_during_build = 0
+            stop_ticks = False
+
+            async def _sim_1s_receiver():
+                nonlocal ticks_during_build
+                while not stop_ticks:
+                    await asyncio.sleep(0.015)
+                    ticks_during_build += 1
+
+            with patch.object(cs, "_compute_live_1m_snapshot", side_effect=_slow_compute):
+                tick_task = asyncio.create_task(_sim_1s_receiver())
+
+                # Enqueue minute 60 (aligned immediately) -> must return in < 30ms despite 120ms worker sleep
+                ts60 = (t0 + pd.Timedelta(minutes=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                await coord.on_live_bar(_make_bar("ES", ts60, 6020.0))
+                await coord.on_live_bar(_make_bar("YM", ts60, 44120.0))
+                t_call = time.perf_counter()
+                await coord.on_live_bar(_make_bar("NQ", ts60, 25090.0))
+                call_ms = (time.perf_counter() - t_call) * 1000.0
+                self.assertLess(call_ms, 50.0, f"on_live_bar blocked event loop for {call_ms:.1f}ms")
+
+                # Enqueue minute 61 immediately while minute 60 is still computing -> strict FIFO order
+                ts61 = (t0 + pd.Timedelta(minutes=61)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                await coord.on_live_bar(_make_bar("ES", ts61, 6021.0))
+                await coord.on_live_bar(_make_bar("YM", ts61, 44122.0))
+                await coord.on_live_bar(_make_bar("NQ", ts61, 25095.0))
+
+                await coord.drain()
+                stop_ticks = True
+                await tick_task
+                coord.cancel()
+
+            # Multiple simulated 1s frames ran on the event loop while the two 120ms 1m builds were in flight
+            self.assertGreaterEqual(ticks_during_build, 6)
+            self.assertEqual(flushed_mins, [0, 1])  # 15:00 then 15:01 in strict chronological order
+            self.assertIsNotNone(eng_1s.ctx)
+            self.assertTrue(all(m.get("compute_ms", 0.0) >= 100.0 for m in flushed_metas))
+
+        asyncio.run(_run_nonblocking())
 
 
 if __name__ == "__main__":

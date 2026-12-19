@@ -168,6 +168,14 @@ class LiveFeatureEngine:
             return False
         return pd.Timestamp(buf[-1]["bar_end_et"]) >= pd.Timestamp(ts_et)
 
+    def snapshot_buffers(self) -> dict[str, list[dict[str, Any]]]:
+        r"""Return thread-safe shallow copies of the rolling NQ/ES/YM bar buffers."""
+        return {
+            "NQ": list(self.buffers["NQ"]),
+            "ES": list(self.buffers["ES"]),
+            "YM": list(self.buffers["YM"]),
+        }
+
     def ingest_live_bar(self, bar: dict[str, Any]) -> pd.DataFrame | None:
         r"""
         Append a single closed 1-minute bar. When an NQ bar arrives and all
@@ -187,47 +195,69 @@ class LiveFeatureEngine:
 
     def build_latest_feature_row(self) -> pd.DataFrame | None:
         r"""Join rolling NQ/ES/YM buffers and run the exact Phase 3/4 feature pipeline."""
-        nq = _compute_symbol_base_indicators(pd.DataFrame(list(self.buffers["NQ"])), is_nq=True)
-        es = _compute_symbol_base_indicators(pd.DataFrame(list(self.buffers["ES"])), is_nq=False)
-        ym = _compute_symbol_base_indicators(pd.DataFrame(list(self.buffers["YM"])), is_nq=False)
+        snaps = self.snapshot_buffers()
+        return build_feature_row_from_snapshots(snaps["NQ"], snaps["ES"], snaps["YM"], return_nq_df=False)
 
-        # Prefix microstructure & burst columns to match Phase 3/4 naming exactly
-        nq = nq.rename(columns={
-            **{c: f"nq_m_{c}" for c in MICRO_BASE_COLS},
-            **{c: f"nq_b_{c}" for c in BURST_BASE_COLS},
-        })
 
-        es_keep = ["bar_end_et", "close", "atr_14", "ema9_1m", "ema20_1m", "ema9_5m", "ema20_5m"]
-        micro_cols = MICRO_BASE_COLS + BURST_BASE_COLS
+def build_feature_row_from_snapshots(
+    nq_bars: list[dict[str, Any]],
+    es_bars: list[dict[str, Any]],
+    ym_bars: list[dict[str, Any]],
+    return_nq_df: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame | None, pd.DataFrame | None] | None:
+    r"""
+    Pure, thread-safe 1-minute feature builder operating on immutable bar
+    snapshots (safe to run via `asyncio.to_thread()` off the event loop).
 
-        es_struct = es[es_keep].rename(columns={c: f"es_{c}" for c in es_keep if c != "bar_end_et"})
-        es_flow = es[["bar_end_et"] + micro_cols].rename(columns={
-            **{c: f"es_m_{c}" for c in MICRO_BASE_COLS},
-            **{c: f"es_b_{c}" for c in BURST_BASE_COLS},
-        })
+    When `return_nq_df=True`, returns `(row_df, nq_base_df)` so the 1s engine
+    can reuse the already-computed NQ base indicators without rebuilding a
+    3,000-row DataFrame a second time.
+    """
+    if min(len(nq_bars), len(es_bars), len(ym_bars)) < 35:
+        return (None, None) if return_nq_df else None
 
-        ym_struct = ym[es_keep].rename(columns={c: f"ym_{c}" for c in es_keep if c != "bar_end_et"})
-        ym_flow = ym[["bar_end_et"] + micro_cols].rename(columns={
-            **{c: f"ym_m_{c}" for c in MICRO_BASE_COLS},
-            **{c: f"ym_b_{c}" for c in BURST_BASE_COLS},
-        })
+    nq_base = _compute_symbol_base_indicators(pd.DataFrame(nq_bars), is_nq=True)
+    es = _compute_symbol_base_indicators(pd.DataFrame(es_bars), is_nq=False)
+    ym = _compute_symbol_base_indicators(pd.DataFrame(ym_bars), is_nq=False)
 
-        # Structural price/EMA state persists across thin pre-market minutes (up to 15m gap),
-        # whereas instantaneous 1m/15s order-flow stays strictly within a 65s tolerance.
-        df = pd.merge_asof(nq, es_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
-        df = pd.merge_asof(df, es_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
-        df = pd.merge_asof(df, ym_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
-        df = pd.merge_asof(df, ym_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
+    # Prefix microstructure & burst columns to match Phase 3/4 naming exactly
+    nq = nq_base.rename(columns={
+        **{c: f"nq_m_{c}" for c in MICRO_BASE_COLS},
+        **{c: f"nq_b_{c}" for c in BURST_BASE_COLS},
+    })
 
-        if len(df) < 35:
-            return None
+    es_keep = ["bar_end_et", "close", "atr_14", "ema9_1m", "ema20_1m", "ema9_5m", "ema20_5m"]
+    micro_cols = MICRO_BASE_COLS + BURST_BASE_COLS
 
-        # Run exact Phase 3 & Phase 4 feature and discrete-trigger functions
-        df, _ = engineer_features(df)
-        df = _add_live_v3_features(df)
-        df = add_fresh_break_triggers(df)
-        df, _ = add_mr_features_and_triggers(df)
-        df = add_pivot_retest_features_and_triggers(df)
-        df = add_short_mr_v2_trigger(df)
+    es_struct = es[es_keep].rename(columns={c: f"es_{c}" for c in es_keep if c != "bar_end_et"})
+    es_flow = es[["bar_end_et"] + micro_cols].rename(columns={
+        **{c: f"es_m_{c}" for c in MICRO_BASE_COLS},
+        **{c: f"es_b_{c}" for c in BURST_BASE_COLS},
+    })
 
-        return df.iloc[[-1]].copy()
+    ym_struct = ym[es_keep].rename(columns={c: f"ym_{c}" for c in es_keep if c != "bar_end_et"})
+    ym_flow = ym[["bar_end_et"] + micro_cols].rename(columns={
+        **{c: f"ym_m_{c}" for c in MICRO_BASE_COLS},
+        **{c: f"ym_b_{c}" for c in BURST_BASE_COLS},
+    })
+
+    # Structural price/EMA state persists across thin pre-market minutes (up to 15m gap),
+    # whereas instantaneous 1m/15s order-flow stays strictly within a 65s tolerance.
+    df = pd.merge_asof(nq, es_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
+    df = pd.merge_asof(df, es_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
+    df = pd.merge_asof(df, ym_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
+    df = pd.merge_asof(df, ym_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
+
+    if len(df) < 35:
+        return (None, None) if return_nq_df else None
+
+    # Run exact Phase 3 & Phase 4 feature and discrete-trigger functions
+    df, _ = engineer_features(df)
+    df = _add_live_v3_features(df)
+    df = add_fresh_break_triggers(df)
+    df, _ = add_mr_features_and_triggers(df)
+    df = add_pivot_retest_features_and_triggers(df)
+    df = add_short_mr_v2_trigger(df)
+
+    row_df = df.iloc[[-1]].copy()
+    return (row_df, nq_base) if return_nq_df else row_df

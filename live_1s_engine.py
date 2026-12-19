@@ -16,7 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from features.indicators import add_base_1m_indicators, safe_atr_denom
+from features.indicators import add_base_1m_indicators, compute_mtf_emas, safe_atr_denom
 from intraday_levels import (
     TP1_TREND_SHORT_SPECS,
     add_intraday_level_columns,
@@ -96,31 +96,56 @@ class Live1sSpecialistEngine:
         except Exception:
             return np.nan
 
-    def update_1m_context(self, nq_bars: list[dict[str, Any]], row_df: pd.DataFrame) -> None:
-        r"""Refresh the prior-closed 1m bear + bull + intraday-level snapshot after each NQ 1m bar close."""
-        if not self.specs or row_df is None or row_df.empty or len(nq_bars) < 35:
-            return
+    def compute_1m_context_snapshot(
+        self,
+        nq_bars: list[dict[str, Any]] | None,
+        row_df: pd.DataFrame,
+        nq_base_df: pd.DataFrame | None = None,
+    ) -> dict[str, Any] | None:
+        r"""
+        Pure, thread-safe computation of the prior-closed 1m context snapshot.
+        Safe to execute in `asyncio.to_thread()` without mutating `self.ctx`.
+        When `nq_base_df` (already computed by `build_feature_row_from_snapshots`)
+        is provided, skips rebuilding the 3,000-row DataFrame and base indicators.
+        """
+        if not self.specs or row_df is None or row_df.empty:
+            return None
 
         row = row_df.iloc[0]
-        df = (
-            pd.DataFrame(nq_bars)
-            .sort_values("bar_end_et")
-            .drop_duplicates("bar_end_et", keep="last")
-            .reset_index(drop=True)
-        )
-        # Canonical base 1m indicators (Wilder ATR-14, 1m/2m/5m EMAs, 5m SMA 54, Globex VWAP)
-        df = add_base_1m_indicators(
-            df,
-            tfs=(1, 2, 5),
-            spans=(9, 20),
-            extra_5m_spans=(40,),
-            include_5m_sma54=True,
-            bfill_htf=True,
-            include_vwap=True,
-            vwap_bands=(1, 2),
-            fill_zero_vol=True,
-            warn_missing_vol_label="[1s Engine WARN]",
-        )
+        if nq_base_df is not None:
+            if len(nq_base_df) < 35:
+                return None
+            df = nq_base_df
+            extras = compute_mtf_emas(
+                df, tfs=(), spans=(), extra_5m_spans=(40,), include_5m_sma54=True, bfill_htf=True
+            )
+            ema40_5m = extras["ema40_5m"]
+            sma54_5m = extras["sma54_5m"]
+        else:
+            if not nq_bars or len(nq_bars) < 35:
+                return None
+            df = (
+                pd.DataFrame(nq_bars)
+                .sort_values("bar_end_et")
+                .drop_duplicates("bar_end_et", keep="last")
+                .reset_index(drop=True)
+            )
+            # Canonical base 1m indicators (Wilder ATR-14, 1m/2m/5m EMAs, 5m SMA 54, Globex VWAP)
+            df = add_base_1m_indicators(
+                df,
+                tfs=(1, 2, 5),
+                spans=(9, 20),
+                extra_5m_spans=(40,),
+                include_5m_sma54=True,
+                bfill_htf=True,
+                include_vwap=True,
+                vwap_bands=(1, 2),
+                fill_zero_vol=True,
+                warn_missing_vol_label="[1s Engine WARN]",
+            )
+            ema40_5m = df["ema40_5m"]
+            sma54_5m = df["sma54_5m"]
+
         atr_s = df["atr_14"]
         atr_denom_s = safe_atr_denom(atr_s)
         atr_med30 = atr_s.rolling(30, min_periods=10).median().replace(0, np.nan)
@@ -132,8 +157,6 @@ class Live1sSpecialistEngine:
         ema20_2m = df["ema20_2m"]
         ema9_5m = df["ema9_5m"]
         ema20_5m = df["ema20_5m"]
-        ema40_5m = df["ema40_5m"]
-        sma54_5m = df["sma54_5m"]
 
         delta = df["close"].diff()
         up = delta.clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
@@ -326,7 +349,7 @@ class Live1sSpecialistEngine:
                 if np.isfinite(val):
                     levels_dict[lbl] = _round_tick(val)
 
-        self.ctx = {
+        return {
             "trading_day": cur_tday,
             "atr_14": atr_val,
             "atr_rel_30": atr_rel_30,
@@ -382,6 +405,21 @@ class Live1sSpecialistEngine:
             "ema9_touch_cnt_15m": ema9_touch_cnt_15m,
             "levels": levels_dict,
         }
+
+    def apply_1m_context(self, new_ctx: dict[str, Any] | None) -> None:
+        r"""Atomically install a precomputed 1m context dict on the event loop."""
+        if new_ctx is not None:
+            self.ctx = new_ctx
+
+    def update_1m_context(
+        self,
+        nq_bars: list[dict[str, Any]] | None,
+        row_df: pd.DataFrame,
+        nq_base_df: pd.DataFrame | None = None,
+    ) -> None:
+        r"""Refresh the prior-closed 1m bear + bull + intraday-level snapshot after each NQ 1m bar close."""
+        new_ctx = self.compute_1m_context_snapshot(nq_bars, row_df, nq_base_df=nq_base_df)
+        self.apply_1m_context(new_ctx)
 
     def _build_rationale(self, spec: dict[str, Any], feat_row: dict[str, float], X_spec: pd.DataFrame) -> dict[str, Any]:
         r"""Linear feature contributions matching copilot_server.build_alert_rationale()."""
