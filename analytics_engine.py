@@ -72,6 +72,14 @@ BASELINE_BENCHMARKS: dict[str, dict[str, Any]] = {
         "win_pct": 34.3,
         "source": "Full-Yr Purged OOF A+ >=p85 (Trail 2m EMA9)",
     },
+    "short_mr_v2_2sig": {
+        "title": "Short VWAP 2σ Failed-Pop (v2)",
+        "side": "SHORT",
+        "tier": "SHADOW",
+        "ev_r": 0.204,
+        "win_pct": 47.5,
+        "source": "Dev 230d (+0.204R) / Lkb 31d (+0.846R) Pure Structural",
+    },
 }
 
 TIME_BUCKETS: list[tuple[str, int, int]] = [

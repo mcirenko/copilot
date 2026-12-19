@@ -62,6 +62,7 @@ from news_wire import BreakingNewsWire
 from optimize_fresh_breaks import score_model
 from optimize_mean_reversion import add_mr_features_and_triggers
 from pivot_retest_features import add_pivot_retest_features_and_triggers
+from short_mr_v2_features import add_short_mr_v2_trigger
 from risk_sizer import (
     compute_position_size,
     load_risk_config,
@@ -107,6 +108,13 @@ SPECIALIST_META = {
         "tier": "SHADOW",
         "note": "Paper-observe SHADOW | Enforced A+ only (>=p85) | 1.5 ATR SL, Trail 2m EMA9 (>=3m, 60m)",
         "trigger_col": "long_pivot_retest",
+    },
+    "short_mr_v2_2sig": {
+        "title": "Short VWAP 2σ Failed-Pop (v2)",
+        "side": "SHORT",
+        "tier": "SHADOW",
+        "note": "SHADOW Challenger vs short_mr_stop1.5 | Pure structural: vwap_z>=2.0, close<1m EMA9, P(Up)<65%, 10m cd | 1.5/2.5 ATR (30m)",
+        "trigger_col": "short_mr_v2_raw",
     },
 }
 
@@ -179,6 +187,24 @@ class AlertTracker:
         self.alerts: list[dict[str, Any]] = []
         self.snapshots: dict[int, dict[str, float]] = {}
         self.active_trading_day: str = ""
+        self.last_fire_ts: dict[str, tuple[str, pd.Timestamp]] = {}
+
+    def is_in_cooldown(self, spec_key: str, trading_day: str, ts_et: pd.Timestamp, cooldown_bars: int) -> bool:
+        r"""Return True if `spec_key` fired within `cooldown_bars` minutes on the same trading day."""
+        if cooldown_bars <= 0:
+            return False
+        prev = self.last_fire_ts.get(spec_key)
+        if not prev:
+            return False
+        prev_day, prev_ts = prev
+        if prev_day != trading_day:
+            return False
+        dt_min = (pd.Timestamp(ts_et) - pd.Timestamp(prev_ts)).total_seconds() / 60.0
+        return 0.0 <= dt_min <= float(cooldown_bars)
+
+    def mark_fired(self, spec_key: str, trading_day: str, ts_et: pd.Timestamp) -> None:
+        r"""Record the latest non-vetoed alert timestamp for per-specialist cooldown tracking."""
+        self.last_fire_ts[spec_key] = (str(trading_day or ""), pd.Timestamp(ts_et))
 
     def prune_to_trading_day(self, cur_tday: str) -> bool:
         r"""
@@ -760,6 +786,12 @@ def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec
         e9_2m = round_tick(safe_float(row.get("ema9_2m", 0.0)))
         vstd = safe_float(row.get("vwap_std", 0.0))
         trigger_text = f"Bull-stack pivot break & retest-hold > {piv:.2f} | Trail 2m EMA9 ({e9_2m:.2f}) | VWAP σ {vstd:.0f}p"
+    elif key == "short_mr_v2_2sig":
+        vz = safe_float(row.get("vwap_z", 0.0))
+        vstd = safe_float(row.get("vwap_std", 0.0))
+        room = safe_float(row.get("dist_to_vwap_atr", 0.0))
+        pup = safe_float(row.get("prob_trend_up", 0.0)) * 100.0
+        trigger_text = f"VWAP {vz:+.2f}σ failed pop (close < 1m EMA9, room {room:.1f} ATR, σ {vstd:.0f}p, P(Up) {pup:.0f}%)"
     else:
         vz = safe_float(row.get("vwap_z", 0.0))
         room = safe_float(row.get("dist_to_vwap_atr", 0.0))
@@ -896,7 +928,10 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         triggered = bool(row.get(meta["trigger_col"], False))
 
         X_spec = row_df[spec["features"]].replace([np.inf, -np.inf], np.nan)
-        raw_score = float(score_model(spec["model"], X_spec, spec["task"])[0])
+        if spec.get("task") == "rule":
+            raw_score = safe_float(row_df.iloc[0].get(spec.get("score_feature", "vwap_z"), 0.0))
+        else:
+            raw_score = float(score_model(spec["model"], X_spec, spec["task"])[0])
         pct_rank = float(np.interp(raw_score, spec["oof_quantiles"], spec["pct_grid"]))
 
         is_bear_1m2m = (
@@ -910,14 +945,33 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         hard_veto = (
             ((key == "long_mr_stop1.5") and is_bear_1m2m)
             or ((key == "short_mr_stop1.5") and (p_up >= 0.75))
+            or ((key == "short_mr_v2_2sig") and (p_up >= float(spec.get("max_prob_trend_up", 0.65))))
+        )
+        in_cooldown = (
+            spec.get("task") == "rule"
+            and state.tracker.is_in_cooldown(key, cur_tday, ts_et, int(spec.get("cooldown_bars", 0) or 0))
         )
 
-        is_a_plus = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_a_plus"])
+        is_a_plus = (
+            triggered
+            and in_window
+            and (not in_news_blackout)
+            and (not hard_veto)
+            and (not in_cooldown)
+            and (raw_score >= spec["thr_a_plus"])
+        )
         if key == "long_mr_stop1.5" or bool(spec.get("enforce_a_plus_only", False)):
             # Enforce A+ only (>= p85)
             is_alert = is_a_plus
         else:
-            is_alert = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_alert"])
+            is_alert = (
+                triggered
+                and in_window
+                and (not in_news_blackout)
+                and (not hard_veto)
+                and (not in_cooldown)
+                and (raw_score >= spec["thr_alert"])
+            )
 
         exit_mode = str(spec.get("exit_mode", "fixed") or "fixed")
         is_trail_exit = exit_mode != "fixed"
@@ -1018,6 +1072,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                 },
                 feature_snapshot=feat_snap,
             )
+            state.tracker.mark_fired(key, cur_tday, ts_et)
             new_alerts.append(rec)
 
     spec_results.update(
@@ -1075,6 +1130,7 @@ def ensure_replay_data_loaded() -> list[str]:
     df, _ = add_mr_features_and_triggers(df)
     df = add_intraday_level_columns(df)
     df = add_pivot_retest_features_and_triggers(df)
+    df = add_short_mr_v2_trigger(df)
 
     mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
     df = df[(mod >= 5 * 60 + 55) & (mod <= 16 * 60 + 20)].reset_index(drop=True)

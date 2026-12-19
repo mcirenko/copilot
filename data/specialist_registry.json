@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_utc": "2026-12-19T10:49:31.578351+00:00",
+  "updated_utc": "2026-12-19T11:19:31.847723+00:00",
   "governance_policy": {
     "immutable_originals": true,
     "never_delete_retired": true,
@@ -254,6 +254,47 @@
           "from_status": null,
           "to_status": "SHADOW",
           "note": "Structural 25-bar swing-pivot retest + 2m EMA9 trail (bundle v1.3)"
+        }
+      ]
+    },
+    "short_mr_v2_2sig": {
+      "spec_key": "short_mr_v2_2sig",
+      "title": "Short VWAP 2\u03c3 Failed-Pop (v2)",
+      "side": "SHORT",
+      "cadence": "1m",
+      "status": "SHADOW",
+      "role": "CHALLENGER",
+      "parent_key": "short_mr_stop1.5",
+      "version": "v1.4",
+      "deployed_date": "2026-12-19",
+      "retired_date": null,
+      "retire_reason": null,
+      "payoff_profile": "standard",
+      "min_eval_trades": 30,
+      "min_eval_weeks": 4,
+      "min_eval_regimes": 2,
+      "params_summary": {
+        "model": "PureStructuralRule (zero ML weights)",
+        "n_features": 24,
+        "stop_atr": 1.5,
+        "target_atr": 2.5,
+        "exit_mode": "fixed",
+        "horizon_bars": 30,
+        "threshold_policy": "vwap_z>=2.0, close<ema9_1m, close_pos<=0.45, P(Up)<0.65, 10m cd"
+      },
+      "offline_baseline": {
+        "ev_r": 0.204,
+        "win_pct": 47.5,
+        "source": "Dev 230d (+0.204R) / Lkb 31d (+0.846R) Pure Structural"
+      },
+      "final_live_snapshot": null,
+      "history": [
+        {
+          "date": "2026-12-19",
+          "action": "DEPLOYED_CHALLENGER",
+          "from_status": null,
+          "to_status": "SHADOW",
+          "note": "Option A (S16) pure structural SHADOW challenger vs short_mr_stop1.5 (bundle v1.4)"
         }
       ]
     }

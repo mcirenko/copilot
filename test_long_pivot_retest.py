@@ -49,7 +49,7 @@ BACKUP_V12_PATH = DATA_DIR / "copilot_live_bundle_v1.2_backup.joblib"
 
 def test_1_bundle_integrity() -> None:
     b13 = joblib.load(BUNDLE_PATH)
-    assert b13["version"] == "v1.3", f"Expected v1.3, got {b13['version']}"
+    assert b13["version"] in ("v1.3", "v1.4"), f"Expected v1.3/v1.4, got {b13['version']}"
 
     expected_1m = {"short_fb_stop1.0", "long_mr_stop1.5", "short_mr_stop1.5", "long_pivot_retest_60m"}
     expected_1s = {"short_ema9_pb_1s", "long_5m_ema9_dip_1s"}
