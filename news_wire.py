@@ -220,12 +220,13 @@ class BreakingNewsWire:
         log_path: Path,
         broadcast_cb: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
         pause_seconds: int = 120,
+        auto_pause_enabled: bool = False,
     ):
         self.log_path = log_path
         self.broadcast_cb = broadcast_cb
         self.pause_seconds = pause_seconds
 
-        self.auto_pause_enabled: bool = True
+        self.auto_pause_enabled: bool = bool(auto_pause_enabled)
         self.pause_until_epoch: float = 0.0
         self.pause_headline: str = ""
         self.pause_category: str = ""

@@ -199,7 +199,7 @@
     table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid #21262d; white-space: nowrap; }
     th { color: var(--muted); font-size: 11px; text-transform: uppercase; position: sticky; top: 0; background: var(--card); z-index: 1; }
-    .log-wrap { max-height: 300px; overflow-y: auto; }
+    .log-wrap { max-height: 440px; overflow-y: auto; }
     .card.has-open-long {
       border-color: #3fb950;
       box-shadow: 0 0 18px rgba(63, 185, 80, 0.32), inset 4px 0 0 #3fb950;
@@ -214,37 +214,52 @@
     tr.alert-row-closed:hover, tr.rationale-row.alert-rat-closed:hover {
       opacity: 1;
     }
+    tr.alert-row-closed.side-long td:first-child,
+    tr.rationale-row.alert-rat-closed.side-long td:first-child {
+      border-left: 3px solid var(--green);
+    }
+    tr.alert-row-closed.side-short td:first-child,
+    tr.rationale-row.alert-rat-closed.side-short td:first-child {
+      border-left: 3px solid var(--red);
+    }
     tr.alert-row-open td { font-weight: 600; }
     tr.alert-row-open.open-long td {
       background: linear-gradient(90deg, rgba(46, 160, 67, 0.30) 0%, rgba(46, 160, 67, 0.16) 100%);
       border-top: 2px solid #3fb950;
     }
-    tr.alert-row-open.open-long td:first-child { border-left: 6px solid #3fb950; }
+    tr.alert-row-open.open-long td:first-child,
+    tr.rationale-row.alert-rat-open.open-long td:first-child {
+      border-left: 6px solid #3fb950;
+    }
     tr.rationale-row.alert-rat-open.open-long td {
-      background: rgba(46, 160, 67, 0.11) !important;
-      border-left: 6px solid #3fb950 !important;
+      background: rgba(46, 160, 67, 0.11);
       border-bottom: 2px solid #3fb950;
     }
     tr.alert-row-open.open-short td {
       background: linear-gradient(90deg, rgba(248, 81, 73, 0.30) 0%, rgba(248, 81, 73, 0.16) 100%);
       border-top: 2px solid #ff5a52;
     }
-    tr.alert-row-open.open-short td:first-child { border-left: 6px solid #ff5a52; }
+    tr.alert-row-open.open-short td:first-child,
+    tr.rationale-row.alert-rat-open.open-short td:first-child {
+      border-left: 6px solid #ff5a52;
+    }
     tr.rationale-row.alert-rat-open.open-short td {
-      background: rgba(248, 81, 73, 0.11) !important;
-      border-left: 6px solid #ff5a52 !important;
+      background: rgba(248, 81, 73, 0.11);
       border-bottom: 2px solid #ff5a52;
     }
-    tr.alert-row-open.open-shadow td {
-      background: linear-gradient(90deg, rgba(88, 166, 255, 0.20) 0%, rgba(88, 166, 255, 0.08) 100%);
-      border-top: 1px solid #58a6ff;
+    tr.alert-row-shadow, tr.rationale-row.alert-rat-shadow {
+      opacity: 0.45; transition: opacity 0.15s ease;
     }
-    tr.alert-row-open.open-shadow td:first-child { border-left: 5px solid #58a6ff; }
-    tr.rationale-row.alert-rat-open.open-shadow td {
-      background: rgba(88, 166, 255, 0.07) !important;
-      border-left: 5px solid #58a6ff !important;
-      border-bottom: 1px solid #58a6ff;
+    tr.alert-row-shadow:hover, tr.rationale-row.alert-rat-shadow:hover {
+      opacity: 0.95;
     }
+    tr.alert-row-shadow td { font-weight: 400; color: var(--muted); }
+    tr.alert-row-shadow td:first-child,
+    tr.rationale-row.alert-rat-shadow td:first-child {
+      border-left: 3px solid var(--border);
+    }
+    .hide-shadow-alerts tr.alert-row-shadow,
+    .hide-shadow-alerts tr.rationale-row.alert-rat-shadow { display: none; }
     @keyframes livePulseDot {
       0%, 100% { opacity: 1; transform: scale(1); }
       50% { opacity: 0.35; transform: scale(0.8); }
@@ -319,27 +334,12 @@
     .bar-track { flex: 1; height: 11px; background: #21262d; border-radius: 6px; overflow: hidden; }
     .bar-fill { height: 100%; transition: width 0.15s ease; }
     .bar-val { width: 44px; text-align: right; font-weight: 600; font-size: 12.5px; }
-    .spec-card { transition: border-color 0.2s, box-shadow 0.2s; }
+    .spec-card { transition: border-color 0.2s, box-shadow 0.2s; padding: 10px 12px; }
     .spec-card.alert-fire { border-color: var(--green); box-shadow: 0 0 14px rgba(46,160,67,0.35); }
     .spec-card.alert-short { border-color: var(--red); box-shadow: 0 0 14px rgba(248,81,73,0.35); }
-    .spec-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; gap: 6px; }
-    .spec-title { font-size: 15px; font-weight: 700; }
-    .spec-note { font-size: 11px; color: var(--muted); margin-bottom: 8px; }
-    .levels {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px;
-      background: #0d1117; border-radius: 6px; padding: 8px; margin-top: 8px; text-align: center;
-    }
-    .levels.cols-4 { grid-template-columns: repeat(4, 1fr); }
-    .levels .lbl { font-size: 10px; color: var(--muted); }
-    .levels .val { font-size: 13.5px; font-weight: 700; }
-    .spec-sizing {
-      margin-top: 7px; padding: 5px 8px; border-radius: 5px; background: #0d1117;
-      border: 1px solid var(--border); font-size: 11.5px; font-weight: 600;
-      display: flex; justify-content: space-between; align-items: center; gap: 6px;
-      color: #a5d6ff; font-variant-numeric: tabular-nums;
-    }
-    .spec-sizing.capped { border-color: var(--amber); color: #f2cc60; background: rgba(210,153,34,0.12); }
-    .spec-sizing.over-risk { border-color: var(--red); color: #ffa198; background: rgba(248,81,73,0.16); }
+    .spec-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; gap: 6px; }
+    .spec-title { font-size: 14px; font-weight: 700; }
+    .spec-note { font-size: 11px; color: var(--muted); margin-bottom: 6px; }
     .risk-ctrl {
       display: inline-flex; align-items: center; gap: 5px;
       background: #21262d; border: 1px solid var(--border); border-radius: 6px;
@@ -432,7 +432,7 @@
           <div class="wire-title-row">
             <span style="font-weight:700; font-size:12.5px; letter-spacing:0.5px; color:var(--muted);">BREAKING NEWS WIRE</span>
             <label style="display:flex; align-items:center; gap:5px; font-size:11px; color:var(--muted); cursor:pointer;">
-              <input type="checkbox" id="wireAutoPauseToggle" checked onchange="toggleWireAutoPause(this.checked)" />
+              <input type="checkbox" id="wireAutoPauseToggle" onchange="toggleWireAutoPause(this.checked)" />
               2m Pause (CRIT)
             </label>
           </div>
@@ -483,6 +483,10 @@
             <span class="badge" id="statNetR">Actionable Net R: +0.00R</span>
             <span class="badge" id="statNetPts">Actionable Net Pts: +0.00 pts</span>
             <span class="badge" id="statMgmtNetR" title="Advisory 50% scale at TP1 (+1.0R) + breakeven runner on trend shorts">50%/BE Net R: +0.00R</span>
+            <label style="display:inline-flex; align-items:center; gap:5px; font-size:11.5px; color:var(--muted); cursor:pointer; margin-left:4px;" title="Hide SHADOW (paper-observe) alerts from the Active Alert Log">
+              <input type="checkbox" id="hideShadowToggle" onchange="toggleHideShadow(this.checked)" />
+              <span id="hideShadowLabel">Hide Shadow</span>
+            </label>
           </div>
         </div>
         <div class="log-wrap">
@@ -512,7 +516,7 @@
     let activeTradingDay = "";
 
     let wireItems = [];
-    let wirePauseState = { auto_pause_enabled: true, paused: false, remaining_sec: 0, headline: "" };
+    let wirePauseState = { auto_pause_enabled: false, paused: false, remaining_sec: 0, headline: "" };
 
 	function playToneSeq(notes, type = "sine", vol = 0.14) {
       if (muted) return;
@@ -607,7 +611,7 @@
     function tierClass(tier) {
       if (tier === "LIVE") return "green";
       if (tier === "CONDITIONAL") return "amber";
-      return "red";
+      return "";
     }
 
 	function outcomeBadge(a) {
@@ -680,8 +684,8 @@
       const szTitle = a.sizing_info
         ? `Budget $${a.sizing_info.budget_usd} · Eff Stop ${a.sizing_info.eff_stop_pts} pts`
         : szLabel;
-      const liveDot = a.status === "OPEN"
-        ? `<span class="live-dot ${a.tier === 'SHADOW' ? 'shadow' : (a.side === 'LONG' ? 'long' : 'short')}" title="Active OPEN alert"></span>`
+      const liveDot = (a.status === "OPEN" && a.tier !== "SHADOW")
+        ? `<span class="live-dot ${a.side === 'LONG' ? 'long' : 'short'}" title="Active OPEN alert"></span>`
         : "";
       const isTrail = (a.exit_mode && a.exit_mode !== "fixed") || a.tgt_px == null;
       const tgtCellHtml = isTrail
@@ -731,24 +735,45 @@
     function applyAlertRowClasses(trMain, trRat, a, isNewArrival = false) {
       const isOpen = a.status === "OPEN";
       const isShadow = a.tier === "SHADOW";
-      const openTone = isShadow ? "open-shadow" : (a.side === "LONG" ? "open-long" : "open-short");
+      if (isShadow) {
+        if (trMain) trMain.className = "alert-row-shadow";
+        if (trRat) trRat.className = "rationale-row alert-rat-shadow";
+        return;
+      }
+      const sideCls = a.side === "LONG" ? "side-long" : "side-short";
+      const openTone = a.side === "LONG" ? "open-long" : "open-short";
       if (trMain) {
-        trMain.className = isOpen ? `alert-row-open ${openTone}` : "alert-row-closed";
-        if (isOpen && isNewArrival && !isShadow) {
+        trMain.className = isOpen ? `alert-row-open ${openTone}` : `alert-row-closed ${sideCls}`;
+        if (isOpen && isNewArrival) {
           trMain.classList.add(a.side === "LONG" ? "alert-flash-long" : "alert-flash-short");
         }
       }
       if (trRat) {
         trRat.className = isOpen
           ? `rationale-row alert-rat-open ${openTone}`
-          : "rationale-row alert-rat-closed";
+          : `rationale-row alert-rat-closed ${sideCls}`;
       }
-      if (!isShadow) {
-        if (isOpen) openActionableAlerts.set(a.id, a.side);
-        else openActionableAlerts.delete(a.id);
-        syncAlertLogCardGlow();
-      }
+      if (isOpen) openActionableAlerts.set(a.id, a.side);
+      else openActionableAlerts.delete(a.id);
+      syncAlertLogCardGlow();
     }
+
+    function toggleHideShadow(hidden) {
+      const card = document.getElementById("alertLogCard");
+      const chk = document.getElementById("hideShadowToggle");
+      const flag = Boolean(hidden);
+      if (card) card.classList.toggle("hide-shadow-alerts", flag);
+      if (chk) chk.checked = flag;
+      try { localStorage.setItem("feruza_hide_shadow", flag ? "1" : "0"); } catch (e) {}
+    }
+
+    (() => {
+      try {
+        if (localStorage.getItem("feruza_hide_shadow") === "1") {
+          toggleHideShadow(true);
+        }
+      } catch (e) {}
+    })();
 
     function escapeHtml(str) {
       return String(str ?? "")
@@ -841,7 +866,6 @@
 
     function renderRationaleInner(a) {
       const r = a.rationale || {};
-      const sideBorder = a.side === "LONG" ? "var(--green)" : "var(--red)";
       const posChips = (r.drivers || [])
         .map(d => `<span class="chip pos">+ ${d.label}: <b>${d.val}</b></span>`)
         .join("");
@@ -877,7 +901,7 @@
       }</div>`;
 
       return `
-        <td colspan="14" style="border-left: 3px solid ${sideBorder};">
+        <td colspan="14">
           <div class="rat-wrap">
             <span class="rat-trigger">${r.trigger_text || ""}</span>
             ${posChips}
@@ -989,6 +1013,12 @@
         mEl.textContent = `50%/BE Net R: ${mSign}${mVal.toFixed(2)}R`;
         mEl.className = "badge " + (mVal > 0 ? "teal" : (mVal < 0 ? "red" : ""));
       }
+
+      const shLbl = document.getElementById("hideShadowLabel");
+      if (shLbl) {
+        const sc = Number(st.shadow_count || 0);
+        shLbl.textContent = sc > 0 ? `Hide Shadow (${sc})` : "Hide Shadow";
+      }
     }
 
     function renderMagnetsStrip(magnets) {
@@ -1011,7 +1041,9 @@
       const grid = document.getElementById("specGrid");
       grid.innerHTML = "";
       Object.values(specs).forEach(s => {
-        const fireCls = s.is_alert ? (s.side === "LONG" ? "alert-fire" : "alert-short") : "";
+        const fireCls = (s.is_alert && s.tier !== "SHADOW")
+          ? (s.side === "LONG" ? "alert-fire" : "alert-short")
+          : "";
         const fillCol = s.pct_rank >= 85 ? "var(--green)" : (s.pct_rank >= 75 ? "var(--blue)" : "#484f58");
         const trigBadge = s.triggered
           ? `<span class="badge ${s.side === 'LONG' ? 'green' : 'red'}">TRIGGERED</span>`
@@ -1039,22 +1071,6 @@
             <div style="font-size:11px; color:var(--muted);">
               Score: <b>${s.raw_score}</b> | Alert &gt;= ${s.thr_alert} | A+ &gt;= ${s.thr_a_plus}
             </div>
-            <div class="levels ${s.tp1_px != null ? 'cols-4' : ''}">
-              <div><div class="lbl">ENTRY</div><div class="val">${s.entry_px}</div></div>
-              <div><div class="lbl">STOP (${s.stop_atr} ATR)</div><div class="val" style="color:var(--red);">${s.stop_px}</div></div>
-              ${s.tp1_px != null ? `<div><div class="lbl">TP1 (+1.0R)</div><div class="val" style="color:#7ce8d2;">${s.tp1_px}</div></div>` : ""}
-              ${(s.exit_mode && s.exit_mode !== "fixed") || s.tgt_px == null
-                ? `<div><div class="lbl">TRAIL (2m EMA9)</div><div class="val" style="color:#7ce8d2;">${s.trail_px != null ? s.trail_px : "2m EMA9"}</div></div>`
-                : `<div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>`}
-            </div>
-            ${(() => {
-              const sz = s.sizing_info;
-              const lbl = s.sizing_label || s.sizing || "";
-              if (!lbl) return "";
-              const cls = sz && sz.over_risk ? "over-risk" : (sz && sz.capped ? "capped" : "");
-              const tip = sz ? `Budget $${sz.budget_usd} · Eff Stop ${sz.eff_stop_pts} pts` : lbl;
-              return `<div class="spec-sizing ${cls}" title="${escapeHtml(tip)}"><span>SIZE (${s.stop_atr} ATR)</span><span>${escapeHtml(lbl)}</span></div>`;
-            })()}
           </div>`;
       });
     }
