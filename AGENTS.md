@@ -13,7 +13,8 @@
 
 ### Core Runtime (Python)
 - `copilot_server.py` — FastAPI + Uvicorn sidecar. Runs Regime Engine v2 + 1m specialists (`score_row`), tracks live/replay alert outcomes (`AlertTracker`), manages `/ws/nt8` and `/ws/ui` (with `session_sync` hydration), and persists feedback/alert logs.
-- `live_feature_engine.py` — Builds real-time 3-index (NQ, ES, YM) 1m + rolled-up 1s microstructure features from NT8 live/warmup bars (3,000-bar rolling buffer for full ETH PDH/PDL).
+- `live_feature_engine.py` — Builds real-time 3-index (NQ, ES, YM) 1m + rolled-up 1s microstructure features from NT8 live/warmup bars (3,000-bar rolling buffer for full ETH PDH/PDL), using split 15m structural vs. 65s order-flow `merge_asof` tolerances.
+- `pivot_retest_features.py` — Shared zero-lookahead 5m SMA 54, VWAP band-width (`vwap_std_atr`), intraday magnet-distance, and swing-pivot break/retest-hold (`long_pivot_retest`) feature & trigger module imported identically by training, replay, and live NT8 engines.
 - `live_1s_engine.py` — Multi-specialist 1-second intrabar engine (`short_ema9_pb_1s` [LIVE], `long_5m_ema9_dip_1s` [SHADOW]) using strictly prior closed 1m bear/bull/intraday-level context + real-time 5s/15s/60s order-flow deques.
 - `intraday_levels.py` — Shared zero-lookahead intraday magnet engine (`ETH PDH/PDL`, `ONH/ONL`, 60m `IBH/IBL`, `VWAP` & `±1σ`/`±2σ`), blocking-magnet detection (`MAGNET @ ...`), and `PRE-OPEN SCALP` (`09:15–09:29 ET`) tagging.
 - `risk_sizer.py` — Stateless fixed-dollar CME contract sizer (`NQ = $20/pt`, `MNQ = $2/pt`, floor-only budget guarantee, `OVER_RISK` guard, `AUTO`/`MNQ_ONLY`/`NQ_ONLY` modes, persisted to `data/risk_config.json`).
@@ -53,6 +54,7 @@
 | `long_mr_stop1.5` | Long VWAP Mean-Rev | LONG | **CONDITIONAL** | `1.5 / 2.0` | Hard veto: `bear_1m2m` stack. **Enforced A+ only (`>= p85`)**. |
 | `short_mr_stop1.5` | Short VWAP Mean-Rev | SHORT | **SHADOW** | `1.5 / 2.0` | Paper-observe only (no chime, excluded from Actionable Net R & NT8 overlay unless `ShowShadowAlerts=true`). **Hard gate: `prob_trend_up < 0.75`**. |
 | `long_5m_ema9_dip_1s` | Long 5m-EMA9 Dip (1s) | LONG | **SHADOW** | `1.5 / 2.5` | Paper-observe only (**enforced A+ only `>= p85`**, 30m horizon, `CORE_LEVELS_39` + `StdLogReg`). 1s bounce off 5m EMA9 in 5m bull trend (`dlt_5s >= +0.05`); requires **30–50 live shadow trades** in `live_alerts_log.csv` as the true untouched OOS gate before any promotion review. |
+| `long_pivot_retest_60m` | Long Pivot Retest (60m) | LONG | **SHADOW** | `1.5 / Trail 2m EMA9` | Paper-observe only (**enforced A+ only `>= p85`**, 60m horizon, `PIVOT_RETEST_FEATURES_52` + `Ridge(alpha=500, RobustScaler)`, bundle v1.3). Structural 25-bar swing-pivot break & retest-hold in `bull_stack` (`atr_14 >= 8.0`, 10-bar cooldown); exits on 1m close `< 2m EMA9` after min 3 bars (`TRAIL EXIT`). Right-skewed trend follower; requires **30–50 live shadow trades** in `live_alerts_log.csv` before any promotion review. |
 
 ### Validated Findings — DO NOT Re-Introduce / Overfit
 - **Do NOT tighten fixed SL distances:** Offline Dev/Lockbox sweeps proved tighter fixed stops (`0.50` / `0.75 ATR`) destroy Lockbox ATR expectancy across all 4 specialists because winners routinely breathe into NQ's noise floor (`short_fb` p75 MAE = `0.63 ATR`; MR p75 MAE = `0.86–0.87 ATR`). Control dollar pain via contract sizing, not tighter fixed stops.
@@ -100,4 +102,5 @@ python test_sl_tightening.py
 python test_risk_sizer.py
 python test_long_1s_parity.py
 python test_pillar4_analytics.py
+python test_long_pivot_retest.py
 ```

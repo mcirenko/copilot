@@ -285,7 +285,7 @@ class TestPillar4Analytics(unittest.TestCase):
             self.assertEqual(empty_res["meta"]["total_resolved_trades"], 0)
             self.assertEqual(empty_res["rollups"]["actionable"]["n"], 0)
             self.assertEqual(empty_res["feedback_audit"]["veto"]["saved_r"], 0.0)
-            self.assertEqual(len(empty_res["specialists"]), 5)
+            self.assertEqual(len(empty_res["specialists"]), len(ae.BASELINE_BENCHMARKS))
             self.assertEqual(len(empty_res["time_of_day"]), 4)
 
             # B. Synthetic CSV covering badges, rollups, est_pnl_usd, and time-of-day buckets
@@ -720,7 +720,7 @@ class TestPillar4Analytics(unittest.TestCase):
         self.assertIn("feedback_audit", data)
         self.assertIn("time_of_day", data)
         self.assertIn("equity_curve", data)
-        self.assertEqual(len(data["specialists"]), 5)
+        self.assertEqual(len(data["specialists"]), len(ae.BASELINE_BENCHMARKS))
 
         r_7d = client.get("/api/analytics?days=7&tier=SHADOW")
         self.assertEqual(r_7d.status_code, 200)

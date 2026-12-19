@@ -616,6 +616,10 @@
         : "";
       if (a.status === "TP HIT") return `<span class="badge green">TP HIT</span>`;
       if (a.status === "SL HIT") return `<span class="badge red">SL HIT</span>${beSaved}`;
+      if (a.status === "TRAIL EXIT") {
+        const cls = Number(a.net_r || 0) >= 0 ? "green" : "amber";
+        return `<span class="badge ${cls}">TRAIL EXIT</span>`;
+      }
       if (a.status === "TIMEOUT" || a.status === "EOD") return `<span class="badge amber">${a.status}</span>${beSaved}`;
       const cutWarn = a.early_cut_warn
         ? ` <span class="badge amber" title="3m close <= -0.25 ATR (${a.early_cut_px || ''}) — consider early cut">CUT? 3m</span>`
@@ -679,6 +683,10 @@
       const liveDot = a.status === "OPEN"
         ? `<span class="live-dot ${a.tier === 'SHADOW' ? 'shadow' : (a.side === 'LONG' ? 'long' : 'short')}" title="Active OPEN alert"></span>`
         : "";
+      const isTrail = (a.exit_mode && a.exit_mode !== "fixed") || a.tgt_px == null;
+      const tgtCellHtml = isTrail
+        ? `<span style="color:#7ce8d2;" title="Trail 2m EMA9 close-break (min ${a.min_bars_before_trail || 3}m, ${a.horizon_bars || 60}m max)">Trail 2m9${a.trail_px != null ? `<div class="tp1-sub">${a.trail_px}</div>` : ""}</span>`
+        : `<span style="color:var(--green);">${a.tgt_px}</span>${tp1Line}`;
       return `
         <td>${liveDot}${a.time_et}</td>
         <td><span class="badge ${a.grade === 'A+' ? 'green' : 'blue'}">${a.grade}</span></td>
@@ -689,7 +697,7 @@
         <td><span class="badge sm ${szCls}" title="${escapeHtml(szTitle)}">${escapeHtml(szLabel)}</span></td>
         <td>${a.entry_px}</td>
         <td style="color:var(--red);">${a.stop_px}</td>
-        <td style="color:var(--green);">${a.tgt_px}${tp1Line}</td>
+        <td>${tgtCellHtml}</td>
         <td>${outcomeBadge(a)}</td>
         <td>${a.exit_px !== null ? a.exit_px : "--"}</td>
         <td>${a.exit_time_et !== null ? a.exit_time_et : "--"}</td>
@@ -1035,7 +1043,9 @@
               <div><div class="lbl">ENTRY</div><div class="val">${s.entry_px}</div></div>
               <div><div class="lbl">STOP (${s.stop_atr} ATR)</div><div class="val" style="color:var(--red);">${s.stop_px}</div></div>
               ${s.tp1_px != null ? `<div><div class="lbl">TP1 (+1.0R)</div><div class="val" style="color:#7ce8d2;">${s.tp1_px}</div></div>` : ""}
-              <div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>
+              ${(s.exit_mode && s.exit_mode !== "fixed") || s.tgt_px == null
+                ? `<div><div class="lbl">TRAIL (2m EMA9)</div><div class="val" style="color:#7ce8d2;">${s.trail_px != null ? s.trail_px : "2m EMA9"}</div></div>`
+                : `<div><div class="lbl">TGT (${s.target_atr} ATR)</div><div class="val" style="color:var(--green);">${s.tgt_px}</div></div>`}
             </div>
             ${(() => {
               const sz = s.sizing_info;

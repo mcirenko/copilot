@@ -287,7 +287,7 @@ class TestRiskSizer(unittest.TestCase):
 
     def test_6_bundle_v12_regression(self):
         bundle = joblib.load(Path("data/copilot_live_bundle.joblib"))
-        self.assertEqual(bundle["version"], "v1.2")
+        self.assertIn(bundle["version"], ("v1.2", "v1.3"))
         s1 = bundle["specialists_1s"]
 
         short_spec = s1["short_ema9_pb_1s"]

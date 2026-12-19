@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 
 from intraday_levels import add_intraday_level_columns
+from pivot_retest_features import add_pivot_retest_features_and_triggers
 from train_regime_v2 import engineer_features
 from validate_fresh_breaks import add_fresh_break_triggers
 from optimize_mean_reversion import add_mr_features_and_triggers
@@ -247,5 +248,6 @@ class LiveFeatureEngine:
         df = _add_live_v3_features(df)
         df = add_fresh_break_triggers(df)
         df, _ = add_mr_features_and_triggers(df)
+        df = add_pivot_retest_features_and_triggers(df)
 
         return df.iloc[[-1]].copy()

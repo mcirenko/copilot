@@ -53,6 +53,8 @@ namespace NinjaTrader.NinjaScript.Indicators
             public double StopPx;
             public double Tp1Px;
             public double TgtPx;
+            public string ExitMode;
+            public double TrailPx;
             public double PctRank;
             public double NetR;
             public bool EarlyCutWarn;
@@ -334,7 +336,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                     "#{0} {1} [{2}] {3:0.0}%{4}", a.Id, a.Specialist, a.Grade, a.PctRank, flagsTag);
 
                 double riskPts = Math.Abs(a.EntryPx - a.StopPx);
-                double rewPts = Math.Abs(a.TgtPx - a.EntryPx);
+                bool hasFixedTp = !double.IsNaN(a.TgtPx);
+                double rewPts = hasFixedTp ? Math.Abs(a.TgtPx - a.EntryPx) : 0.0;
 
                 // Entry line (Blue dashed)
                 string tEnt = prefix + "ENT";
@@ -382,22 +385,45 @@ namespace NinjaTrader.NinjaScript.Indicators
                     tp1Banner = string.Format(CultureInfo.InvariantCulture, " | TP1 {0:0.00}", a.Tp1Px);
                 }
 
-                // Take-Profit line (LimeGreen solid)
-                string tTp = prefix + "TP";
-                Draw.HorizontalLine(this, tTp, false, a.TgtPx, Brushes.LimeGreen, DashStyleHelper.Solid, 2);
-                _drawnTags.Add(tTp);
+                // Take-Profit line (LimeGreen solid) or Dynamic Trail line (MediumAquamarine dashed)
+                string tpBanner;
+                if (hasFixedTp)
+                {
+                    string tTp = prefix + "TP";
+                    Draw.HorizontalLine(this, tTp, false, a.TgtPx, Brushes.LimeGreen, DashStyleHelper.Solid, 2);
+                    _drawnTags.Add(tTp);
 
-                string tTpLbl = prefix + "TP_L";
-                Draw.Text(this, tTpLbl, false,
-                    string.Format(CultureInfo.InvariantCulture, "  TP {0:0.00} (+{1:0.0} pts)", a.TgtPx, rewPts),
-                    0, a.TgtPx, isLong ? 12 : -12, Brushes.LimeGreen, labelFont,
-                    TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
-                _drawnTags.Add(tTpLbl);
+                    string tTpLbl = prefix + "TP_L";
+                    Draw.Text(this, tTpLbl, false,
+                        string.Format(CultureInfo.InvariantCulture, "  TP {0:0.00} (+{1:0.0} pts)", a.TgtPx, rewPts),
+                        0, a.TgtPx, isLong ? 12 : -12, Brushes.LimeGreen, labelFont,
+                        TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
+                    _drawnTags.Add(tTpLbl);
+                    tpBanner = string.Format(CultureInfo.InvariantCulture, "TP {0:0.00}", a.TgtPx);
+                }
+                else if (!double.IsNaN(a.TrailPx))
+                {
+                    string tTr = prefix + "TRAIL";
+                    Draw.HorizontalLine(this, tTr, false, a.TrailPx, Brushes.MediumAquamarine, DashStyleHelper.Dash, 2);
+                    _drawnTags.Add(tTr);
+
+                    string tTrLbl = prefix + "TRAIL_L";
+                    Draw.Text(this, tTrLbl, false,
+                        string.Format(CultureInfo.InvariantCulture, "  TRAIL 2m EMA9 {0:0.00}", a.TrailPx),
+                        0, a.TrailPx, isLong ? -12 : 12, Brushes.MediumAquamarine, labelFont,
+                        TextAlignment.Left, Brushes.Transparent, Brushes.Transparent, 0);
+                    _drawnTags.Add(tTrLbl);
+                    tpBanner = string.Format(CultureInfo.InvariantCulture, "TRAIL 2m9 {0:0.00}", a.TrailPx);
+                }
+                else
+                {
+                    tpBanner = "TRAIL 2m9";
+                }
 
                 string szBanner = !string.IsNullOrEmpty(a.SizingLabel) ? (" | " + a.SizingLabel) : "";
                 bannerLines.Add(string.Format(CultureInfo.InvariantCulture,
-                    "{0}{1} | {2} @ {3:0.00} | SL {4:0.00}{5} | TP {6:0.00} | {7:+0.00;-0.00;0.00}R",
-                    shortTitle, szBanner, a.Side, a.EntryPx, a.StopPx, tp1Banner, a.TgtPx, a.NetR));
+                    "{0}{1} | {2} @ {3:0.00} | SL {4:0.00}{5} | {6} | {7:+0.00;-0.00;0.00}R",
+                    shortTitle, szBanner, a.Side, a.EntryPx, a.StopPx, tp1Banner, tpBanner, a.NetR));
                 if (!string.IsNullOrEmpty(a.MagnetText))
                 {
                     bannerLines.Add("   ! " + a.MagnetText);
@@ -470,7 +496,9 @@ namespace NinjaTrader.NinjaScript.Indicators
             double entry = ExtractDouble(objJson, "entry_px", double.NaN);
             double stop = ExtractDouble(objJson, "stop_px", double.NaN);
             double tgt = ExtractDouble(objJson, "tgt_px", double.NaN);
-            if (double.IsNaN(entry) || double.IsNaN(stop) || double.IsNaN(tgt))
+            string exitMode = ExtractString(objJson, "exit_mode", "fixed");
+            bool isTrail = !string.Equals(exitMode, "fixed", StringComparison.OrdinalIgnoreCase);
+            if (double.IsNaN(entry) || double.IsNaN(stop) || (!isTrail && double.IsNaN(tgt)))
                 return null;
 
             return new OverlayAlert
@@ -486,6 +514,8 @@ namespace NinjaTrader.NinjaScript.Indicators
                 StopPx = stop,
                 Tp1Px = ExtractDouble(objJson, "tp1_px", double.NaN),
                 TgtPx = tgt,
+                ExitMode = exitMode,
+                TrailPx = ExtractDouble(objJson, "trail_px", double.NaN),
                 PctRank = ExtractDouble(objJson, "pct_rank", 0.0),
                 NetR = ExtractDouble(objJson, "net_r", 0.0),
                 EarlyCutWarn = ExtractBool(objJson, "early_cut_warn", false),

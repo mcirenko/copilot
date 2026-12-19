@@ -64,6 +64,14 @@ BASELINE_BENCHMARKS: dict[str, dict[str, Any]] = {
         "win_pct": 41.1,
         "source": "OOF A+ >=p85 (+2s)",
     },
+    "long_pivot_retest_60m": {
+        "title": "Long Pivot Retest (60m)",
+        "side": "LONG",
+        "tier": "SHADOW",
+        "ev_r": 0.190,
+        "win_pct": 34.3,
+        "source": "Full-Yr Purged OOF A+ >=p85 (Trail 2m EMA9)",
+    },
 }
 
 TIME_BUCKETS: list[tuple[str, int, int]] = [
@@ -237,7 +245,7 @@ def _compute_trade_stats(trades: list[dict[str, Any]]) -> tuple[dict[str, Any], 
     rs = [float(t["net_r"]) for t in trades]
     tp = sum(1 for t in trades if t["status"] == "TP HIT")
     sl = sum(1 for t in trades if t["status"] == "SL HIT")
-    to_eod = sum(1 for t in trades if t["status"] in ("TIMEOUT", "EOD"))
+    to_eod = sum(1 for t in trades if t["status"] in ("TIMEOUT", "EOD", "TRAIL EXIT"))
 
     wins = [r for r in rs if r > 0.0]
     losses = [r for r in rs if r < 0.0]

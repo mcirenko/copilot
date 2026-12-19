@@ -61,6 +61,7 @@ from news_calendar import NewsCalendarManager
 from news_wire import BreakingNewsWire
 from optimize_fresh_breaks import score_model
 from optimize_mean_reversion import add_mr_features_and_triggers
+from pivot_retest_features import add_pivot_retest_features_and_triggers
 from risk_sizer import (
     compute_position_size,
     load_risk_config,
@@ -99,6 +100,13 @@ SPECIALIST_META = {
         "tier": "SHADOW",
         "note": "Paper-observe only (-0.047R full-year OOF) | Gate: P(Trend Up) < 75%",
         "trigger_col": "short_mr",
+    },
+    "long_pivot_retest_60m": {
+        "title": "Long Pivot Retest (60m)",
+        "side": "LONG",
+        "tier": "SHADOW",
+        "note": "Paper-observe SHADOW | Enforced A+ only (>=p85) | 1.5 ATR SL, Trail 2m EMA9 (>=3m, 60m)",
+        "trigger_col": "long_pivot_retest",
     },
 }
 
@@ -216,6 +224,10 @@ class AlertTracker:
             "mae_pts": 0.0,
             "mfe_r": 0.0,
             "mae_r": 0.0,
+            "exit_mode": str(alert.get("exit_mode", "fixed") or "fixed"),
+            "trail_col": alert.get("trail_col"),
+            "min_bars_before_trail": int(alert.get("min_bars_before_trail", 3) or 3),
+            "trail_px": alert.get("trail_px"),
             "tp1_px": tp1_px,
             "tp1_hit": False,
             "tp1_time_et": None,
@@ -248,17 +260,19 @@ class AlertTracker:
         r"""Track cumulative MFE / MAE in points and R multiples (clamped at exit barrier)."""
         entry_px = float(a["entry_px"])
         stop_px = float(a["stop_px"])
-        tgt_px = float(a["tgt_px"])
+        raw_tgt = a.get("tgt_px")
+        has_tgt = raw_tgt is not None
+        tgt_px = float(raw_tgt) if has_tgt else entry_px
         if a["side"] == "LONG":
             raw_fav = max(0.0, high_px - entry_px)
             raw_adv = max(0.0, entry_px - low_px)
             max_stop_pts = max(0.0, entry_px - stop_px)
-            max_tgt_pts = max(0.0, tgt_px - entry_px)
+            max_tgt_pts = max(0.0, tgt_px - entry_px) if has_tgt else raw_fav
         else:
             raw_fav = max(0.0, entry_px - low_px)
             raw_adv = max(0.0, high_px - entry_px)
             max_stop_pts = max(0.0, stop_px - entry_px)
-            max_tgt_pts = max(0.0, entry_px - tgt_px)
+            max_tgt_pts = max(0.0, entry_px - tgt_px) if has_tgt else raw_fav
 
         prev_mfe = float(a.get("mfe_pts", 0.0))
         prev_mae = float(a.get("mae_pts", 0.0))
@@ -374,15 +388,16 @@ class AlertTracker:
 
             stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
             friction_r = self.slippage_pts / stop_dist
-            reward_r = a["target_atr"] / a["stop_atr"]
+            is_trail = (str(a.get("exit_mode", "fixed") or "fixed") != "fixed") or (a.get("tgt_px") is None)
+            reward_r = (a["target_atr"] / a["stop_atr"]) if (not is_trail and a["stop_atr"] > 0) else 0.0
 
             if a["side"] == "LONG":
                 sl_hit = low_px <= a["stop_px"]
-                tp_hit = high_px >= a["tgt_px"]
+                tp_hit = (False if is_trail else (high_px >= a["tgt_px"]))
                 mtm_r = (close_px - a["entry_px"]) / stop_dist
             else:
                 sl_hit = high_px >= a["stop_px"]
-                tp_hit = low_px <= a["tgt_px"]
+                tp_hit = (False if is_trail else (low_px <= a["tgt_px"]))
                 mtm_r = (a["entry_px"] - close_px) / stop_dist
 
             prev_tp1 = bool(a.get("tp1_hit"))
@@ -432,7 +447,14 @@ class AlertTracker:
 
         return milestones, ticks
 
-    def update_on_bar(self, high_px: float, low_px: float, close_px: float, time_str: str) -> list[dict[str, Any]]:
+    def update_on_bar(
+        self,
+        high_px: float,
+        low_px: float,
+        close_px: float,
+        time_str: str,
+        trail_levels: dict[str, float] | None = None,
+    ) -> list[dict[str, Any]]:
         r"""
         Advance all OPEN alerts by one 1-minute bar. Returns the list of
         alert records whose state changed (either floating R update or resolved).
@@ -445,22 +467,37 @@ class AlertTracker:
             a["bars_elapsed"] += 1
             stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
             friction_r = self.slippage_pts / stop_dist
-            reward_r = a["target_atr"] / a["stop_atr"]
+            is_trail = (str(a.get("exit_mode", "fixed") or "fixed") != "fixed") or (a.get("tgt_px") is None)
+            reward_r = (a["target_atr"] / a["stop_atr"]) if (not is_trail and a["stop_atr"] > 0) else 0.0
+
+            trail_val_raw = None
+            if is_trail and trail_levels:
+                t_col = str(a.get("trail_col") or "ema9_2m")
+                raw_t = trail_levels.get(t_col)
+                if raw_t is not None and np.isfinite(raw_t):
+                    trail_val_raw = float(raw_t)
+                    a["trail_px"] = round_tick(trail_val_raw)
 
             if a["side"] == "LONG":
                 sl_hit = low_px <= a["stop_px"]
-                tp_hit = high_px >= a["tgt_px"]
+                tp_hit = (False if is_trail else (high_px >= a["tgt_px"]))
                 mtm_r = (close_px - a["entry_px"]) / stop_dist
             else:
                 sl_hit = high_px >= a["stop_px"]
-                tp_hit = low_px <= a["tgt_px"]
+                tp_hit = (False if is_trail else (low_px <= a["tgt_px"]))
                 mtm_r = (a["entry_px"] - close_px) / stop_dist
+
+            trail_hit = False
+            if is_trail and not sl_hit and trail_val_raw is not None:
+                min_b = int(a.get("min_bars_before_trail", 3) or 3)
+                if a["bars_elapsed"] >= min_b:
+                    trail_hit = (close_px < trail_val_raw) if a["side"] == "LONG" else (close_px > trail_val_raw)
 
             self._update_excursion(a, high_px, low_px, stop_dist, sl_hit, tp_hit)
 
             resolved_now = False
             is_timeout = False
-            # Conservative tie-break: same-bar SL + TP touch counts as SL HIT
+            # Conservative tie-break: same-bar SL + TP/trail touch counts as SL HIT
             if sl_hit:
                 a["status"] = "SL HIT"
                 a["exit_px"] = a["stop_px"]
@@ -474,6 +511,14 @@ class AlertTracker:
                 a["exit_px"] = a["tgt_px"]
                 a["exit_time_et"] = time_str
                 a["net_r"] = round(reward_r - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+                resolved_now = True
+            elif trail_hit:
+                a["status"] = "TRAIL EXIT"
+                a["exit_px"] = round_tick(close_px)
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(mtm_r - friction_r, 3)
                 raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
                 a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
@@ -605,7 +650,7 @@ class AlertTracker:
 
         write_hdr = not ALERTS_CSV_PATH.exists()
         sz = a.get("sizing_info") or {}
-        row = {c: a.get(c, "") for c in cols}
+        row = {c: ("" if a.get(c) is None else a.get(c, "")) for c in cols}
         row["sizing_label"] = a.get("sizing_label", sz.get("label", ""))
         row["sizing_qty"] = sz.get("qty", "")
         row["actual_risk_usd"] = sz.get("actual_risk_usd", "")
@@ -710,6 +755,11 @@ def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec
         room = safe_float(row.get("dist_to_vwap_atr", 0.0))
         div = " + 1s delta absorption" if int(safe_float(row.get("delta_div_long", 0))) else ""
         trigger_text = f"VWAP {vz:+.2f}σ flush rejection (room {room:.1f} ATR){div}"
+    elif key == "long_pivot_retest_60m":
+        piv = round_tick(safe_float(row.get("pivot_hi_25", 0.0)))
+        e9_2m = round_tick(safe_float(row.get("ema9_2m", 0.0)))
+        vstd = safe_float(row.get("vwap_std", 0.0))
+        trigger_text = f"Bull-stack pivot break & retest-hold > {piv:.2f} | Trail 2m EMA9 ({e9_2m:.2f}) | VWAP σ {vstd:.0f}p"
     else:
         vz = safe_float(row.get("vwap_z", 0.0))
         room = safe_float(row.get("dist_to_vwap_atr", 0.0))
@@ -791,7 +841,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
     sizing_mode = ref_size["label"]
 
     # Step 1: Resolve/update previously opened alerts on this new bar
-    alert_updates = state.tracker.update_on_bar(high_px, low_px, close_px, time_hms)
+    trail_levels = {"ema9_2m": safe_float(row.get("ema9_2m", np.nan), np.nan)}
+    alert_updates = state.tracker.update_on_bar(high_px, low_px, close_px, time_hms, trail_levels=trail_levels)
 
     # Step 2: Regime Engine v2 inference
     reg_cfg = bundle["regime"]
@@ -862,22 +913,29 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
         )
 
         is_a_plus = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_a_plus"])
-        if key == "long_mr_stop1.5":
-            # Enforce A+ only (>= p85) on top of bear_1m2m veto
+        if key == "long_mr_stop1.5" or bool(spec.get("enforce_a_plus_only", False)):
+            # Enforce A+ only (>= p85)
             is_alert = is_a_plus
         else:
             is_alert = triggered and in_window and (not in_news_blackout) and (not hard_veto) and (raw_score >= spec["thr_alert"])
+
+        exit_mode = str(spec.get("exit_mode", "fixed") or "fixed")
+        is_trail_exit = exit_mode != "fixed"
+        trail_col = spec.get("trail_col")
+        min_bars_before_trail = int(spec.get("min_bars_before_trail", 3) or 3)
+        trail_val = safe_float(row.get(trail_col or "ema9_2m", np.nan), np.nan) if is_trail_exit else np.nan
+        trail_px = round_tick(trail_val) if (is_trail_exit and np.isfinite(trail_val)) else None
 
         stop_dist = spec["stop_atr"] * atr_14
         tgt_dist = spec["target_atr"] * atr_14
         entry_px = round_tick(close_px)
         if meta["side"] == "LONG":
             stop_px = round_tick(close_px - stop_dist)
-            tgt_px = round_tick(close_px + tgt_dist)
+            tgt_px = None if is_trail_exit else round_tick(close_px + tgt_dist)
             tp1_px = None
         else:
             stop_px = round_tick(close_px + stop_dist)
-            tgt_px = round_tick(close_px - tgt_dist)
+            tgt_px = None if is_trail_exit else round_tick(close_px - tgt_dist)
             tp1_px = round_tick(close_px - stop_dist) if key in TP1_TREND_SHORT_SPECS else None
 
         size_info = compute_position_size(abs(entry_px - stop_px), meta["tier"], state.risk_config)
@@ -897,6 +955,9 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             "thr_a_plus": round(spec["thr_a_plus"], 4),
             "stop_atr": spec["stop_atr"],
             "target_atr": spec["target_atr"],
+            "exit_mode": exit_mode,
+            "trail_col": trail_col,
+            "trail_px": trail_px,
             "entry_px": entry_px,
             "stop_px": stop_px,
             "tp1_px": tp1_px,
@@ -913,8 +974,13 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             }
             feat_snap = {k: (v if np.isfinite(v) else None) for k, v in feat_snap.items()}
             veto_match = state.feedback.find_veto_match(key, spec, X_spec)
+            magnet_tgt = (
+                tgt_px
+                if tgt_px is not None
+                else round_tick(entry_px + (2.5 * atr_14 if meta["side"] == "LONG" else -2.5 * atr_14))
+            )
             magnet_warning, magnet_text = find_blocking_magnets(
-                meta["side"], entry_px, tgt_px, atr_14, intraday_levels
+                meta["side"], entry_px, magnet_tgt, atr_14, intraday_levels
             )
 
             rec = state.tracker.register(
@@ -935,6 +1001,10 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                     "stop_px": stop_px,
                     "tp1_px": tp1_px,
                     "tgt_px": tgt_px,
+                    "exit_mode": exit_mode,
+                    "trail_col": trail_col,
+                    "min_bars_before_trail": min_bars_before_trail,
+                    "trail_px": trail_px,
                     "stop_atr": spec["stop_atr"],
                     "target_atr": spec["target_atr"],
                     "horizon_bars": int(spec.get("horizon_bars", 15)),
@@ -1004,6 +1074,7 @@ def ensure_replay_data_loaded() -> list[str]:
     df = add_fresh_break_triggers(df)
     df, _ = add_mr_features_and_triggers(df)
     df = add_intraday_level_columns(df)
+    df = add_pivot_retest_features_and_triggers(df)
 
     mod = df["bar_end_et"].dt.hour * 60 + df["bar_end_et"].dt.minute
     df = df[(mod >= 5 * 60 + 55) & (mod <= 16 * 60 + 20)].reset_index(drop=True)
