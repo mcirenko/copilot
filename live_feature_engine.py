@@ -187,22 +187,39 @@ class LiveFeatureEngine:
                 self.buffers[sym].append(self._normalize_bar(b))
         return {k: len(v) for k, v in self.buffers.items()}
 
+    def append_live_bar(self, bar: dict[str, Any]) -> tuple[str, pd.Timestamp] | None:
+        r"""Append a single closed 1-minute bar without triggering feature inference yet."""
+        sym = str(bar.get("symbol", "")).upper()
+        if sym not in self.buffers:
+            return None
+        norm = self._normalize_bar(bar)
+        self.buffers[sym].append(norm)
+        return sym, norm["bar_end_et"]
+
+    def is_ready(self) -> bool:
+        r"""Return True once NQ, ES, and YM all hold at least 35 rolling 1-minute bars."""
+        return min(len(self.buffers["NQ"]), len(self.buffers["ES"]), len(self.buffers["YM"])) >= 35
+
+    def has_symbol_bar_at(self, sym: str, ts_et: pd.Timestamp) -> bool:
+        r"""Return True if `sym` has already ingested a 1-minute bar at or after `ts_et`."""
+        buf = self.buffers.get(sym)
+        if not buf:
+            return False
+        return pd.Timestamp(buf[-1]["bar_end_et"]) >= pd.Timestamp(ts_et)
+
     def ingest_live_bar(self, bar: dict[str, Any]) -> pd.DataFrame | None:
         r"""
         Append a single closed 1-minute bar. When an NQ bar arrives and all
         three buffers have at least 35 bars, compute and return the latest
         fully-featured 1-row DataFrame ready for `score_row()`.
         """
-        sym = str(bar.get("symbol", "")).upper()
-        if sym not in self.buffers:
+        res = self.append_live_bar(bar)
+        if res is None:
             return None
-
-        self.buffers[sym].append(self._normalize_bar(bar))
+        sym, _ = res
 
         # Only fire inference on NQ bar close once minimum rolling history exists
-        if sym != "NQ":
-            return None
-        if min(len(self.buffers["NQ"]), len(self.buffers["ES"]), len(self.buffers["YM"])) < 35:
+        if sym != "NQ" or not self.is_ready():
             return None
 
         return self.build_latest_feature_row()

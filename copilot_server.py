@@ -31,9 +31,10 @@ import asyncio
 import csv
 import json
 import os
+import time
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import joblib
 import numpy as np
@@ -122,6 +123,7 @@ FEEDBACK_LOG_PATH = DATA_DIR / "feedback_episodes.jsonl"
 ALERTS_CSV_PATH = DATA_DIR / "live_alerts_log.csv"
 RISK_CONFIG_PATH = DATA_DIR / "risk_config.json"
 LIVE_TAPE_DIR = DATA_DIR / "live_tape"
+ES_YM_SYNC_WAIT_SEC = 1.5  # Max non-blocking wait for same-minute ES/YM close after NQ closes
 
 
 class FeedbackRequest(BaseModel):
@@ -756,6 +758,99 @@ class AlertTracker:
             w.writerow(row)
 
 
+class LiveBarSyncCoordinator:
+    r"""
+    Non-blocking async micro-barrier that eliminates the 1-bar ES/YM lag when
+    NQ's 1-minute bar arrives milliseconds ahead of ES and YM on `/ws/nt8`.
+
+    - Fast path (0 ms): if ES & YM already closed the same minute, scores immediately.
+    - Micro-wait path: waits up to `max_wait_sec` (default 1.5s) while `/ws/nt8`
+      continues ingesting ES, YM, and 1s bars; flushes the instant both ES & YM
+      arrive for that minute.
+    - Thin-tape fallback: if ES or YM does not print within `max_wait_sec` (e.g.,
+      quiet pre-market), flushes automatically using backward `merge_asof`.
+    """
+
+    def __init__(
+        self,
+        live_engine: LiveFeatureEngine,
+        on_flush_cb: Callable[[pd.DataFrame, dict[str, Any]], Awaitable[None]],
+        max_wait_sec: float = ES_YM_SYNC_WAIT_SEC,
+    ):
+        self.live_engine = live_engine
+        self.on_flush_cb = on_flush_cb
+        self.max_wait_sec = float(max_wait_sec)
+        self._pending: dict[str, Any] | None = None
+
+    async def on_live_bar(self, bar: dict[str, Any]) -> None:
+        sym_in = str(bar.get("symbol", "")).upper()
+        # Preserve strict chronological order if a newer NQ bar arrives before prior flush
+        if sym_in == "NQ" and self._pending is not None:
+            await self._flush_pending(reason="next_nq_arrived")
+
+        res = self.live_engine.append_live_bar(bar)
+        if res is None:
+            return
+        sym, ts_et = res
+
+        if sym == "NQ":
+            if not self.live_engine.is_ready():
+                return
+            if self.live_engine.has_symbol_bar_at("ES", ts_et) and self.live_engine.has_symbol_bar_at("YM", ts_et):
+                row_df = self.live_engine.build_latest_feature_row()
+                if row_df is not None:
+                    await self.on_flush_cb(
+                        row_df,
+                        {"sync_wait_ms": 0.0, "es_aligned": True, "ym_aligned": True, "reason": "immediate"},
+                    )
+                return
+            arrived = time.monotonic()
+            task = asyncio.create_task(self._timeout_flush(ts_et))
+            self._pending = {"ts_et": ts_et, "arrived_mono": arrived, "task": task}
+        elif self._pending is not None:
+            target_ts = self._pending["ts_et"]
+            if self.live_engine.has_symbol_bar_at("ES", target_ts) and self.live_engine.has_symbol_bar_at("YM", target_ts):
+                await self._flush_pending(reason="aligned")
+
+    async def _timeout_flush(self, target_ts: pd.Timestamp) -> None:
+        try:
+            await asyncio.sleep(self.max_wait_sec)
+        except asyncio.CancelledError:
+            return
+        if self._pending is not None and self._pending["ts_et"] == target_ts:
+            await self._flush_pending(reason="timeout")
+
+    async def _flush_pending(self, reason: str) -> None:
+        pend = self._pending
+        if pend is None:
+            return
+        self._pending = None
+        task = pend.get("task")
+        cur_task = asyncio.current_task()
+        if task is not None and task is not cur_task and not task.done():
+            task.cancel()
+
+        target_ts = pend["ts_et"]
+        wait_ms = round((time.monotonic() - pend["arrived_mono"]) * 1000.0, 1)
+        sync_meta = {
+            "sync_wait_ms": wait_ms,
+            "es_aligned": self.live_engine.has_symbol_bar_at("ES", target_ts),
+            "ym_aligned": self.live_engine.has_symbol_bar_at("YM", target_ts),
+            "reason": reason,
+        }
+        row_df = self.live_engine.build_latest_feature_row()
+        if row_df is not None:
+            await self.on_flush_cb(row_df, sync_meta)
+
+    def cancel(self) -> None:
+        pend = self._pending
+        self._pending = None
+        if pend is not None:
+            task = pend.get("task")
+            if task is not None and not task.done():
+                task.cancel()
+
+
 class CopilotState:
     r"""Holds loaded model bundle, alert tracker, UI sockets, and replay task state."""
 
@@ -914,7 +1009,11 @@ def build_alert_rationale(key: str, spec: dict[str, Any], row: pd.Series, X_spec
     }
 
 
-def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
+def score_row(
+    row_df: pd.DataFrame,
+    mode: str = "REPLAY",
+    sync_meta: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     r"""
     1. Advance any OPEN alerts against this bar's High/Low/Close.
     2. Run Regime Engine v2 + all 3 Specialists on the current bar.
@@ -979,6 +1078,7 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
                 "p_trend_up": round(p_up * 100, 1),
                 "p_trend_down": round(p_down * 100, 1),
             },
+            sync_meta=sync_meta,
         )
 
     # Step 3: Score all 3 verified Specialists & register new alerts
@@ -1588,6 +1688,25 @@ async def websocket_nt8(ws: WebSocket):
         "message": "NinjaTrader 8 connected. Waiting for warmup / live bars...",
         "nt8_connected": True,
     })
+    async def _flush_live_1m(row_df: pd.DataFrame, sync_meta: dict[str, Any]) -> None:
+        state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
+        payload = score_row(row_df, mode="LIVE_NT8", sync_meta=sync_meta)
+        state.last_live_payload = payload
+        if payload.get("session_reset"):
+            await state.broadcast({
+                "type": "session_sync",
+                "trading_day": payload.get("trading_day", ""),
+                "alerts": [],
+                "session_stats": state.tracker.get_session_stats(),
+            })
+        await state.broadcast(payload)
+        asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
+
+    bar_sync = LiveBarSyncCoordinator(
+        state.live_engine,
+        on_flush_cb=_flush_live_1m,
+        max_wait_sec=ES_YM_SYNC_WAIT_SEC,
+    )
     try:
         while True:
             raw = await ws.receive_text()
@@ -1614,20 +1733,7 @@ async def websocket_nt8(ws: WebSocket):
 
             elif mtype == "live_bar":
                 state.tape.record_1m_bar(msg["bar"])
-                row_df = state.live_engine.ingest_live_bar(msg["bar"])
-                if row_df is not None:
-                    state.engine_1s.update_1m_context(list(state.live_engine.buffers["NQ"]), row_df)
-                    payload = score_row(row_df, mode="LIVE_NT8")
-                    state.last_live_payload = payload
-                    if payload.get("session_reset"):
-                        await state.broadcast({
-                            "type": "session_sync",
-                            "trading_day": payload.get("trading_day", ""),
-                            "alerts": [],
-                            "session_stats": state.tracker.get_session_stats(),
-                        })
-                    await state.broadcast(payload)
-                    asyncio.create_task(asyncio.to_thread(state.voice.update_pending_outcomes))
+                await bar_sync.on_live_bar(msg["bar"])
 
             elif mtype == "live_1s_bar":
                 bar_1s = msg["bar"]
@@ -1693,6 +1799,7 @@ async def websocket_nt8(ws: WebSocket):
                         })
 
     except WebSocketDisconnect:
+        bar_sync.cancel()
         state.nt8_connected = False
         await state.broadcast({
             "type": "status",
@@ -1700,6 +1807,7 @@ async def websocket_nt8(ws: WebSocket):
             "nt8_connected": False,
         })
     except Exception as exc:
+        bar_sync.cancel()
         state.nt8_connected = False
         print(f"[NT8 ERROR] {exc!r}")
         await state.broadcast({

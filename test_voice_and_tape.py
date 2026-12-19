@@ -10,6 +10,7 @@ Usage:
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 import py_compile
 import tempfile
@@ -156,6 +157,128 @@ class TestVoiceAndTape(unittest.TestCase):
         base = Path(__file__).resolve().parent
         for fname in ("voice_journal.py", "live_tape.py", "live_feature_engine.py", "copilot_server.py"):
             py_compile.compile(str(base / fname), doraise=True)
+
+    def test_6_multi_symbol_tape_and_received_utc(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = LiveTapeRecorder(Path(td))
+            ts = "2026-12-21T15:04:00Z"
+            # CopilotStreamer sends "symbol" (not "sym"); all 3 MUST be archived separately
+            for sym, px in [("NQ", 25000.0), ("ES", 6000.0), ("YM", 44000.0)]:
+                rec.record_1m_bar({
+                    "symbol": sym, "bar_end_utc": ts,
+                    "o": px, "h": px + 2, "l": px - 2, "c": px + 1, "v": 100,
+                })
+            # Duplicate ES bar at same timestamp MUST be deduped
+            rec.record_1m_bar({
+                "symbol": "ES", "bar_end_utc": ts,
+                "o": 6000.0, "h": 6002.0, "l": 5998.0, "c": 6001.0, "v": 100,
+            })
+            rec.record_1m_features(
+                pd.Timestamp("2026-12-21 10:04:00-05:00"),
+                {"atr_14": 22.5},
+                {"dominant": "CHOP"},
+                sync_meta={"sync_wait_ms": 42.0, "es_aligned": True, "ym_aligned": True, "reason": "aligned"},
+            )
+            tape = load_day_tape(Path(td), "2026-12-21")
+            b1m = tape["bars_1m"]
+            self.assertEqual(len(b1m), 3)
+            self.assertEqual(list(b1m["symbol"]), ["NQ", "ES", "YM"])
+            self.assertTrue(all(isinstance(v, str) and len(v) >= 20 for v in b1m["received_utc"]))
+            f1m = tape["features_1m"]
+            self.assertEqual(len(f1m), 1)
+            self.assertEqual(f1m.iloc[0]["sync"]["reason"], "aligned")
+
+    def test_7_async_es_ym_sync_micro_barrier(self):
+        import copilot_server as cs
+
+        def _make_bar(sym: str, ts_utc: str, px: float, dlt: float) -> dict:
+            return {
+                "symbol": sym, "bar_end_utc": ts_utc,
+                "o": px, "h": px + 3.0, "l": px - 3.0, "c": px + 1.0, "v": 100,
+                "vol_1m": 100, "delta_1m": dlt * 100, "delta_ratio_1m": dlt, "ntr_1m": 50,
+                "avg_sz_1m": 2.0, "large_ntr_1m": 2, "spread_mean_1m": 0.25, "spread_max_1m": 0.5,
+                "active_secs_1m": 50, "delta_1s_std": 2.0, "max_abs_delta_1s": 5.0,
+                "pos_delta_sec_ratio": 0.5, "dlt_ratio_5s": dlt, "ntr_5s": 10,
+                "dlt_ratio_15s": dlt, "ntr_15s": 20, "large_ntr_15s": 1, "spread_15s": 0.25,
+                "dlt_ratio_30s": dlt, "ntr_30s": 30,
+            }
+
+        async def _run_cases():
+            eng = LiveFeatureEngine()
+            t0 = pd.Timestamp("2026-12-21 14:00:00Z")
+            # Warmup 40 aligned bars (prior minute has delta = -0.50 on ES/YM)
+            for i in range(40):
+                ts_s = (t0 + pd.Timedelta(minutes=i)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                eng.append_live_bar(_make_bar("NQ", ts_s, 25000.0 + i, 0.10))
+                eng.append_live_bar(_make_bar("ES", ts_s, 6000.0 + i * 0.25, -0.50))
+                eng.append_live_bar(_make_bar("YM", ts_s, 44000.0 + i * 2.0, -0.50))
+
+            flushed: list[tuple[pd.DataFrame, dict]] = []
+
+            async def _cb(row_df: pd.DataFrame, meta: dict):
+                flushed.append((row_df, meta))
+
+            coord = cs.LiveBarSyncCoordinator(eng, on_flush_cb=_cb, max_wait_sec=0.15)
+
+            # Case A: NQ arrives FIRST for min 40, then ES (+20ms) & YM (+40ms) with delta = +0.77
+            ts40 = (t0 + pd.Timedelta(minutes=40)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            await coord.on_live_bar(_make_bar("NQ", ts40, 25040.0, 0.20))
+            self.assertEqual(len(flushed), 0)  # Waiting cleanly for ES/YM
+            await asyncio.sleep(0.02)
+            await coord.on_live_bar(_make_bar("ES", ts40, 6010.0, 0.77))
+            self.assertEqual(len(flushed), 0)  # Still waiting for YM
+            await asyncio.sleep(0.02)
+            await coord.on_live_bar(_make_bar("YM", ts40, 44080.0, 0.88))
+            self.assertEqual(len(flushed), 1)
+            df40, m40 = flushed[-1]
+            self.assertEqual(m40["reason"], "aligned")
+            self.assertTrue(m40["es_aligned"] and m40["ym_aligned"])
+            self.assertLess(m40["sync_wait_ms"], 140.0)
+            # Crucial: same-minute ES (+0.77) & YM (+0.88) attached — NOT stale -0.50!
+            self.assertAlmostEqual(float(df40.iloc[0]["es_m_delta_ratio_1m"]), 0.77, places=6)
+            self.assertAlmostEqual(float(df40.iloc[0]["ym_m_delta_ratio_1m"]), 0.88, places=6)
+
+            # Case B: Fast path (ES & YM arrive BEFORE NQ for min 41 -> 0ms immediate)
+            ts41 = (t0 + pd.Timedelta(minutes=41)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            await coord.on_live_bar(_make_bar("ES", ts41, 6011.0, 0.33))
+            await coord.on_live_bar(_make_bar("YM", ts41, 44082.0, 0.44))
+            await coord.on_live_bar(_make_bar("NQ", ts41, 25041.0, 0.25))
+            self.assertEqual(len(flushed), 2)
+            df41, m41 = flushed[-1]
+            self.assertEqual(m41["reason"], "immediate")
+            self.assertEqual(m41["sync_wait_ms"], 0.0)
+            self.assertAlmostEqual(float(df41.iloc[0]["es_m_delta_ratio_1m"]), 0.33, places=6)
+
+            # Case C: Thin pre-market fallback (YM missing -> flushes after 150ms timeout)
+            ts42 = (t0 + pd.Timedelta(minutes=42)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            await coord.on_live_bar(_make_bar("NQ", ts42, 25042.0, 0.15))
+            await coord.on_live_bar(_make_bar("ES", ts42, 6012.0, 0.55))
+            await asyncio.sleep(0.22)
+            self.assertEqual(len(flushed), 3)
+            _, m42 = flushed[-1]
+            self.assertEqual(m42["reason"], "timeout")
+            self.assertTrue(m42["es_aligned"])
+            self.assertFalse(m42["ym_aligned"])
+
+            # Case D: Back-to-back NQ burst flushes older bar strictly before newer bar
+            ts43 = (t0 + pd.Timedelta(minutes=43)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            ts44 = (t0 + pd.Timedelta(minutes=44)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            await coord.on_live_bar(_make_bar("NQ", ts43, 25043.0, 0.11))
+            await coord.on_live_bar(_make_bar("NQ", ts44, 25044.0, 0.12))
+            self.assertEqual(len(flushed), 4)
+            df43, m43 = flushed[-1]
+            self.assertEqual(m43["reason"], "next_nq_arrived")
+            self.assertEqual(pd.Timestamp(df43.iloc[0]["bar_end_et"]).minute, 43)
+            coord.cancel()
+
+        asyncio.run(_run_cases())
+
+    def test_8_streamer_auto_contract_syntax(self):
+        cs_txt = (Path(__file__).resolve().parent / "nt8" / "CopilotStreamer.cs").read_text(encoding="utf-8")
+        self.assertEqual(cs_txt.count("{"), cs_txt.count("}"))
+        self.assertIn('EsSymbol = "AUTO";', cs_txt)
+        self.assertIn('YmSymbol = "AUTO";', cs_txt)
+        self.assertIn("ResolveSecondarySymbol", cs_txt)
 
 
 if __name__ == "__main__":

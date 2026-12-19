@@ -23,6 +23,7 @@ using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using NinjaTrader.Cbi;
@@ -74,11 +75,11 @@ namespace NinjaTrader.NinjaScript.Indicators
         private const int WARMUP_CHUNK_SIZE = 250;
 
         [NinjaScriptProperty]
-        [Display(Name = "ES Contract", Description = "Front-month ES contract name", Order = 1, GroupName = "Copilot")]
+        [Display(Name = "ES Contract", Description = "ES contract ('AUTO' matches chart expiry, e.g. ES 03-27)", Order = 1, GroupName = "Copilot")]
         public string EsSymbol { get; set; }
 
         [NinjaScriptProperty]
-        [Display(Name = "YM Contract", Description = "Front-month YM contract name", Order = 2, GroupName = "Copilot")]
+        [Display(Name = "YM Contract", Description = "YM contract ('AUTO' matches chart expiry, e.g. YM 03-27)", Order = 2, GroupName = "Copilot")]
         public string YmSymbol { get; set; }
 
         [NinjaScriptProperty]
@@ -101,15 +102,19 @@ namespace NinjaTrader.NinjaScript.Indicators
                 IsSuspendedWhileInactive = false;
                 BarsRequiredToPlot = 1;
 
-                EsSymbol = "ES 12-26";
-                YmSymbol = "YM 12-26";
+                EsSymbol = "AUTO";
+                YmSymbol = "AUTO";
                 ServerUrl = "ws://127.0.0.1:8000/ws/nt8";
                 WarmupBars = 2880;
             }
             else if (State == State.Configure)
             {
-                AddDataSeries(EsSymbol, BarsPeriodType.Minute, 1);
-                AddDataSeries(YmSymbol, BarsPeriodType.Minute, 1);
+                string resolvedEs = ResolveSecondarySymbol(EsSymbol, "ES");
+                string resolvedYm = ResolveSecondarySymbol(YmSymbol, "YM");
+                Print(string.Format("CopilotStreamer: Resolved secondary feeds -> {0}, {1} (chart: {2})",
+                    resolvedEs, resolvedYm, Instrument != null ? Instrument.FullName : "?"));
+                AddDataSeries(resolvedEs, BarsPeriodType.Minute, 1);
+                AddDataSeries(resolvedYm, BarsPeriodType.Minute, 1);
             }
             else if (State == State.DataLoaded)
             {
@@ -268,6 +273,26 @@ namespace NinjaTrader.NinjaScript.Indicators
                 );
                 EnqueueMessage("{\"type\":\"live_bar\",\"bar\":" + barJson + "}");
             }
+        }
+
+        private string ResolveSecondarySymbol(string configured, string root)
+        {
+            string val = (configured ?? string.Empty).Trim();
+            if (!string.IsNullOrEmpty(val) && !val.Equals("AUTO", StringComparison.OrdinalIgnoreCase))
+                return val;
+
+            // Mirror the exact MM-YY contract month on the primary chart (handles early rollover week!)
+            if (Instrument != null)
+            {
+                string full = Instrument.FullName ?? string.Empty;
+                var m = Regex.Match(full, @"\b(\d{2}-\d{2})\b");
+                if (m.Success)
+                    return root + " " + m.Groups[1].Value;
+
+                if (Instrument.Expiry > DateTime.MinValue && Instrument.Expiry.Year >= 2020)
+                    return root + " " + Instrument.Expiry.ToString("MM-yy", CultureInfo.InvariantCulture);
+            }
+            return root + " ##-##";
         }
 
         private void BuildAndEnqueueWarmupChunks()

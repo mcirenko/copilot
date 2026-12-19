@@ -16,6 +16,7 @@ Design goals:
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import threading
@@ -60,8 +61,9 @@ class LiveTapeRecorder:
         try:
             ts_et = pd.to_datetime(ts_utc, utc=True).tz_convert("America/New_York")
             tday = _trading_day_from_ts(ts_et)
-            sym = str(bar.get("sym", "NQ") or "NQ").upper()
+            sym = str(bar.get("symbol") or bar.get("sym") or "NQ").upper()
             dedup_key = (sym, str(ts_utc))
+            received_utc = datetime.now(timezone.utc).isoformat()
             with self._lock:
                 if self._seen_day != tday:
                     self._seen_1m.clear()
@@ -72,8 +74,10 @@ class LiveTapeRecorder:
                 rec = {
                     **bar,
                     "sym": sym,
+                    "symbol": sym,
                     "trading_day": tday,
                     "bar_end_et": ts_et.isoformat(),
+                    "received_utc": received_utc,
                 }
                 self._append_jsonl(self._day_dir(tday) / "bars_1m.jsonl", rec)
             return tday
@@ -108,8 +112,9 @@ class LiveTapeRecorder:
         ts_et: pd.Timestamp,
         features: dict[str, Any],
         regime: dict[str, Any] | None = None,
+        sync_meta: dict[str, Any] | None = None,
     ) -> str | None:
-        r"""Archive the 1-minute NQ 137-feature vector + regime probabilities."""
+        r"""Archive the 1-minute NQ feature vector, regime probabilities, and ES/YM sync telemetry."""
         try:
             tday = _trading_day_from_ts(ts_et)
             rec = {
@@ -118,6 +123,8 @@ class LiveTapeRecorder:
                 "regime": regime or {},
                 "features": features,
             }
+            if sync_meta:
+                rec["sync"] = sync_meta
             with self._lock:
                 self._append_jsonl(self._day_dir(tday) / "features_1m.jsonl", rec)
             return tday
