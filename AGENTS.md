@@ -20,6 +20,8 @@
 - `risk_sizer.py` — Stateless fixed-dollar CME contract sizer (`NQ = $20/pt`, `MNQ = $2/pt`, floor-only budget guarantee, `OVER_RISK` guard, `AUTO`/`MNQ_ONLY`/`NQ_ONLY` modes, persisted to `data/risk_config.json`).
 - `feedback_store.py` — Human-in-the-loop VETO/APPROVE episode persistence (`data/feedback_episodes.jsonl`), `|coef_|`-weighted cosine VETO matcher (`match_count` + top-3 shared feature drivers), and atomic outcome backfill on live alert resolution.
 - `analytics_engine.py` — Strictly read-only live calibration scorecard (per-specialist vs. OOF/Lockbox baselines, `HEALTHY`/`DRIFT WARNING`/`READY FOR PROMOTION REVIEW`/`COLLECTING` badges), VETO/APPROVE & reason-tag value-add (`saved_r`), time-of-day ET breakdown, and cumulative Net R equity curves (`/api/analytics`).
+- `specialist_registry.py` — Permanent Champion/Challenger lineage & retired-specialist archive (`data/specialist_registry.json`, immutable originals, never deletes retired agents).
+- `weekly_audit.py` — Strictly read-only weekly governance audit requiring multi-regime evidence (min trades + min calendar weeks + ≥2 regimes) plus `Ex-Top1-Day`, 90% bootstrap CI, Champion-vs-Challenger shared-day comparison, and VETO research leads (`data/audits/YYYY-MM-DD.md`).
 - `news_calendar.py` — Weekly USD ForexFactory calendar blackout manager (`-3m` to `+2m` alert suppression).
 - `news_wire.py` — Live breaking macro news wire with 2-minute `CRITICAL` auto-pause.
 - `voice_journal.py` — Push-to-talk voice note recorder/transcriber (`Ctrl+Shift+Space`), syncing chart snapshots and 137-feature context to `data/journal/`.
@@ -103,4 +105,6 @@ python test_risk_sizer.py
 python test_long_1s_parity.py
 python test_pillar4_analytics.py
 python test_long_pivot_retest.py
+python test_governance_audit.py
+python weekly_audit.py --no-write
 ```
