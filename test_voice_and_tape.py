@@ -17,6 +17,7 @@ import unittest
 
 import pandas as pd
 
+from live_feature_engine import LiveFeatureEngine
 from live_tape import LiveTapeRecorder, load_day_tape
 from voice_journal import VOICE_PROMPT, _clean_transcript, _normalize_spoken_timestamps, parse_spoken_anchor
 
@@ -118,9 +119,42 @@ class TestVoiceAndTape(unittest.TestCase):
             self.assertEqual(len(day19["bars_1s"]), 1)
             self.assertTrue(day19["bars_1m"].empty)
 
-    def test_4_py_compile(self):
+    def test_4_ym_premarket_gap_preserves_structure_without_stale_flow(self):
+        eng = LiveFeatureEngine()
+        base_ts = pd.Timestamp("2026-12-18T12:00:00Z")
+        for i in range(45):
+            ts_str = (base_ts + pd.Timedelta(minutes=i)).isoformat()
+            eng.ingest_live_bar({
+                "symbol": "NQ", "bar_end_utc": ts_str,
+                "o": 27500.0 - i, "h": 27505.0 - i, "l": 27495.0 - i, "c": 27499.0 - i, "v": 200,
+                "delta_ratio_1m": -0.20, "dlt_ratio_15s": -0.25,
+            })
+            eng.ingest_live_bar({
+                "symbol": "ES", "bar_end_utc": ts_str,
+                "o": 6100.0 - 0.2 * i, "h": 6101.0 - 0.2 * i, "l": 6099.0 - 0.2 * i, "c": 6099.5 - 0.2 * i, "v": 300,
+                "delta_ratio_1m": -0.15, "dlt_ratio_15s": -0.15,
+            })
+            # Simulate YM going quiet for the final 4 minutes (thin pre-market)
+            if i <= 40:
+                eng.ingest_live_bar({
+                    "symbol": "YM", "bar_end_utc": ts_str,
+                    "o": 44000.0 - 2 * i, "h": 44005.0 - 2 * i, "l": 43995.0 - 2 * i, "c": 43998.0 - 2 * i, "v": 40,
+                    "delta_ratio_1m": -0.30, "dlt_ratio_15s": -0.30,
+                })
+
+        row_df = eng.build_latest_feature_row()
+        self.assertIsNotNone(row_df)
+        r = row_df.iloc[0]
+        # Structural YM features & 3-index alignment MUST stay populated across a 4m gap
+        self.assertTrue(pd.notna(r["ym_ema_spread_5m"]))
+        self.assertTrue(pd.notna(r["ym_dist_ema9_5m"]))
+        self.assertTrue(pd.notna(r["idx_align_5m"]))
+        # Stale 4-minute-old instantaneous YM 1m flow MUST remain NaN (no stale flow leak)
+        self.assertTrue(pd.isna(r["ym_m_delta_ratio_1m"]))
+
+    def test_5_py_compile(self):
         base = Path(__file__).resolve().parent
-        for fname in ("voice_journal.py", "live_tape.py", "copilot_server.py"):
+        for fname in ("voice_journal.py", "live_tape.py", "live_feature_engine.py", "copilot_server.py"):
             py_compile.compile(str(base / fname), doraise=True)
 
 

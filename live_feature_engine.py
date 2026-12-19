@@ -218,23 +218,26 @@ class LiveFeatureEngine:
         })
 
         es_keep = ["bar_end_et", "close", "atr_14", "ema9_1m", "ema20_1m", "ema9_5m", "ema20_5m"]
-        es_ren = {
-            **{c: f"es_{c}" for c in es_keep if c != "bar_end_et"},
+        micro_cols = MICRO_BASE_COLS + BURST_BASE_COLS
+
+        es_struct = es[es_keep].rename(columns={c: f"es_{c}" for c in es_keep if c != "bar_end_et"})
+        es_flow = es[["bar_end_et"] + micro_cols].rename(columns={
             **{c: f"es_m_{c}" for c in MICRO_BASE_COLS},
             **{c: f"es_b_{c}" for c in BURST_BASE_COLS},
-        }
-        es = es[es_keep + MICRO_BASE_COLS + BURST_BASE_COLS].rename(columns=es_ren)
+        })
 
-        ym_ren = {
-            **{c: f"ym_{c}" for c in es_keep if c != "bar_end_et"},
+        ym_struct = ym[es_keep].rename(columns={c: f"ym_{c}" for c in es_keep if c != "bar_end_et"})
+        ym_flow = ym[["bar_end_et"] + micro_cols].rename(columns={
             **{c: f"ym_m_{c}" for c in MICRO_BASE_COLS},
             **{c: f"ym_b_{c}" for c in BURST_BASE_COLS},
-        }
-        ym = ym[es_keep + MICRO_BASE_COLS + BURST_BASE_COLS].rename(columns=ym_ren)
+        })
 
-        # Backward merge_asof ensures slight arrival offsets between NQ/ES/YM never drop a bar
-        df = pd.merge_asof(nq, es, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
-        df = pd.merge_asof(df, ym, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
+        # Structural price/EMA state persists across thin pre-market minutes (up to 15m gap),
+        # whereas instantaneous 1m/15s order-flow stays strictly within a 65s tolerance.
+        df = pd.merge_asof(nq, es_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
+        df = pd.merge_asof(df, es_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
+        df = pd.merge_asof(df, ym_struct, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(minutes=15))
+        df = pd.merge_asof(df, ym_flow, on="bar_end_et", direction="backward", tolerance=pd.Timedelta(seconds=65))
 
         if len(df) < 35:
             return None
