@@ -257,23 +257,38 @@ def test_p85_gate_horizon30_and_csv_logging() -> None:
     assert rec["horizon_bars"] == 30
     assert rec["mode"] == "LIVE_NT8"
     assert rec["stop_px"] == 20971.0 and rec["tgt_px"] == 21051.0 and rec["tp1_px"] is None
+    assert rec["cadence"] == "1s" and rec["entry_epoch"] is not None
 
-    # 3. Verify 30-minute horizon timeout + LIVE_NT8 CSV logging in isolated temp CSV
+    # 3. Verify 30-minute exact wall-clock horizon timeout + mid-minute 1m immunity + LIVE_NT8 CSV logging
+    entry_ep = float(rec["entry_epoch"])
     with tempfile.TemporaryDirectory() as td:
         tmp_csv = Path(td) / "live_alerts_log.csv"
         orig_csv = cs.ALERTS_CSV_PATH
         try:
             cs.ALERTS_CSV_PATH = tmp_csv
-            # Advance 20 bars without touching SL (20971) or TP (21051) -> MUST still be OPEN!
-            for b in range(1, 21):
-                tr.update_on_bar(high_px=21020.0, low_px=20990.0, close_px=21010.0, time_str=f"10:{15+b:02d}:00")
-            assert rec["status"] == "OPEN" and rec["bars_elapsed"] == 20
-            assert not tmp_csv.exists(), "Alert resolved too early at bar 20!"
+            # Enclosing 1m bar close (+50s) with extreme pre-entry low/high MUST NOT stop/TP/corrupt 1s alert
+            tr.update_on_bar(
+                high_px=21100.0, low_px=20900.0, close_px=21005.0,
+                time_str="10:16:00", bar_end_epoch=entry_ep + 50.0,
+            )
+            assert rec["status"] == "OPEN" and rec["bars_elapsed"] == 0
+            assert rec["mfe_pts"] == 0.0 and rec["mae_pts"] == 0.0
+            assert not tmp_csv.exists(), "1m bar pre-entry prices falsely resolved 1s alert!"
 
-            # Advance remaining 10 bars (bars 21..30) -> MUST resolve as TIMEOUT at bar 30 and log to CSV!
-            for b in range(21, 31):
-                tr.update_on_bar(high_px=21020.0, low_px=20990.0, close_px=21015.0, time_str=f"10:{15+b:02d}:00")
-            assert rec["status"] == "TIMEOUT" and rec["bars_elapsed"] == 30
+            # Advance to 29m59s (1799s) via 1s bars without touching SL/TP -> MUST still be OPEN!
+            tr.update_on_1s_bar(
+                high_px=21020.0, low_px=20990.0, close_px=21010.0,
+                time_str="10:45:09", sec_epoch=entry_ep + 1799.0,
+            )
+            assert rec["status"] == "OPEN" and rec["bars_elapsed"] == 29
+            assert not tmp_csv.exists(), "Alert resolved too early before 1800s!"
+
+            # At exact 30m00s (1800s) -> MUST resolve as TIMEOUT and log to CSV!
+            ms, _ = tr.update_on_1s_bar(
+                high_px=21020.0, low_px=20990.0, close_px=21015.0,
+                time_str="10:45:10", sec_epoch=entry_ep + 1800.0,
+            )
+            assert len(ms) == 1 and rec["status"] == "TIMEOUT" and rec["bars_elapsed"] == 30
             assert tmp_csv.exists(), "Resolved LIVE_NT8 SHADOW alert was not logged to CSV!"
 
             with tmp_csv.open("r", encoding="utf-8") as f:
@@ -301,6 +316,99 @@ def test_p85_gate_horizon30_and_csv_logging() -> None:
     print("P85_GATE_HORIZON30_AND_CSV_LOG_OK", flush=True)
 
 
+def test_mid_minute_1s_isolation_and_timeout_fallback() -> None:
+    r"""Verify LIVE `short_ema9_pb_1s` cannot be contaminated by enclosing/subsequent 1m bar high/low."""
+    import copilot_server as cs
+
+    tr = cs.AlertTracker(slippage_pts=0.50)
+    entry_ts = pd.Timestamp("2026-12-18 10:03:25-05:00")
+    entry_ep = float(entry_ts.timestamp())
+
+    a1 = tr.register({
+        "mode": "REPLAY",
+        "cadence": "1s",
+        "entry_epoch": entry_ep,
+        "spec_key": "short_ema9_pb_1s",
+        "time_et": "10:03:25",
+        "trading_day": "2026-12-18",
+        "specialist": "Short EMA9 Pullback (1s)",
+        "side": "SHORT",
+        "tier": "LIVE",
+        "grade": "A+",
+        "pct_rank": 90.0,
+        "entry_px": 25000.0,
+        "stop_px": 25020.0,
+        "tp1_px": 24980.0,
+        "tgt_px": 24970.0,
+        "stop_atr": 1.0,
+        "target_atr": 1.5,
+        "horizon_bars": 20,
+        "atr_14": 20.0,
+        "regime": "TREND DOWN",
+    })
+
+    # 1. Pre-entry / entry-second 1s bar MUST be ignored
+    ms0, tk0 = tr.update_on_1s_bar(25050.0, 24950.0, 25000.0, "10:03:25", sec_epoch=entry_ep)
+    assert len(ms0) == 0 and len(tk0) == 0 and a1["status"] == "OPEN"
+
+    # 2. Enclosing 10:04:00 1m bar (+35s) with high above SL & low below TP MUST NOT resolve/corrupt alert
+    upd = tr.update_on_bar(
+        high_px=25050.0, low_px=24950.0, close_px=24998.0,
+        time_str="10:04:00", bar_end_epoch=entry_ep + 35.0,
+    )
+    assert len(upd) == 0
+    assert a1["status"] == "OPEN"
+    assert a1["bars_elapsed"] == 0
+    assert a1["mfe_pts"] == 0.0 and a1["mae_pts"] == 0.0
+    assert a1["tp1_hit"] is False
+
+    # 3. Post-entry 1s bar hits TP1 cleanly, then another hits SL (with runner BE)
+    ms1, _ = tr.update_on_1s_bar(25002.0, 24980.0, 24982.0, "10:03:40", sec_epoch=entry_ep + 15.0)
+    assert len(ms1) == 1 and a1["status"] == "OPEN" and a1["tp1_hit"] is True and a1["mfe_pts"] == 20.0
+
+    ms2, _ = tr.update_on_1s_bar(25021.0, 24999.0, 25020.0, "10:04:30", sec_epoch=entry_ep + 65.0)
+    assert len(ms2) == 1 and a1["status"] == "SL HIT" and a1["runner_status"] == "BE HIT"
+    assert a1["bars_elapsed"] == 1
+
+    # 4. Silent-tape 1m TIMEOUT fallback: uses close_px only, never leaks 1m high/low into SL/TP/TP1/MAE
+    a2 = tr.register({
+        "mode": "REPLAY",
+        "cadence": "1s",
+        "entry_epoch": entry_ep,
+        "spec_key": "short_ema9_pb_1s",
+        "time_et": "10:03:25",
+        "trading_day": "2026-12-18",
+        "specialist": "Short EMA9 Pullback (1s)",
+        "side": "SHORT",
+        "tier": "LIVE",
+        "grade": "A+",
+        "pct_rank": 90.0,
+        "entry_px": 25000.0,
+        "stop_px": 25020.0,
+        "tp1_px": 24980.0,
+        "tgt_px": 24970.0,
+        "stop_atr": 1.0,
+        "target_atr": 1.5,
+        "horizon_bars": 20,
+        "atr_14": 20.0,
+        "regime": "TREND DOWN",
+    })
+    upd_to = tr.update_on_bar(
+        high_px=25050.0, low_px=24950.0, close_px=24995.0,
+        time_str="10:24:00", bar_end_epoch=entry_ep + 1235.0,
+    )
+    assert len(upd_to) == 1
+    assert a2["status"] == "TIMEOUT"
+    assert a2["exit_px"] == 24995.0
+    assert a2["runner_status"] == "TIMEOUT"
+    assert a2["tp1_hit"] is False
+    assert a2["mfe_pts"] == 0.0 and a2["mae_pts"] == 0.0
+    assert a2["bars_elapsed"] == 20
+
+    print("MID_MINUTE_1S_ISOLATION_AND_FALLBACK_OK", flush=True)
+
+
 if __name__ == "__main__":
     test_feature_parity()
     test_p85_gate_horizon30_and_csv_logging()
+    test_mid_minute_1s_isolation_and_timeout_fallback()

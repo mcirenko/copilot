@@ -240,6 +240,8 @@ class AlertTracker:
         record = {
             **alert,
             "id": self.next_id,
+            "cadence": str(alert.get("cadence", "1m") or "1m"),
+            "entry_epoch": float(alert["entry_epoch"]) if alert.get("entry_epoch") is not None else None,
             "bars_elapsed": 0,
             "status": "OPEN",
             "exit_px": None,
@@ -396,12 +398,16 @@ class AlertTracker:
         low_px: float,
         close_px: float,
         time_str: str,
+        sec_epoch: float | None = None,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         r"""
-        Real-time 1-second intrabar check for all OPEN alerts (without advancing
-        1-minute `bars_elapsed` or timeout counters).
+        Real-time 1-second intrabar check for all OPEN alerts.
+        For `cadence == "1s"` alerts, this is the sole price/barrier/excursion
+        and exact wall-clock timeout evaluator (preventing 1m bar pre-entry
+        contamination). For `cadence == "1m"` alerts, it evaluates real-time
+        SL/TP/TP1/BE and excursions without advancing 1m `bars_elapsed`.
         Returns `(milestone_updates, tick_updates)`:
-          - `milestone_updates`: alerts that just resolved (`SL HIT` / `TP HIT`)
+          - `milestone_updates`: alerts that just resolved (`SL HIT` / `TP HIT` / `TIMEOUT`)
             or crossed `tp1_hit` / `BE HIT` (broadcast to UI + NT8 overlay).
           - `tick_updates`: still-OPEN alerts with updated live P&L / MAE / MFE
             (broadcast to browser dashboard only, avoiding NT8 redraw churn).
@@ -412,10 +418,21 @@ class AlertTracker:
             if a["status"] != "OPEN":
                 continue
 
+            entry_ep = a.get("entry_epoch")
+            if sec_epoch is not None and entry_ep is not None and float(sec_epoch) <= float(entry_ep):
+                continue
+
             stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
             friction_r = self.slippage_pts / stop_dist
             is_trail = (str(a.get("exit_mode", "fixed") or "fixed") != "fixed") or (a.get("tgt_px") is None)
             reward_r = (a["target_atr"] / a["stop_atr"]) if (not is_trail and a["stop_atr"] > 0) else 0.0
+
+            is_1s = str(a.get("cadence", "1m") or "1m") == "1s"
+            is_timeout = False
+            if is_1s and sec_epoch is not None and entry_ep is not None:
+                elapsed_sec = max(0.0, float(sec_epoch) - float(entry_ep))
+                a["bars_elapsed"] = int(elapsed_sec // 60.0)
+                is_timeout = elapsed_sec >= float(a["horizon_bars"]) * 60.0
 
             if a["side"] == "LONG":
                 sl_hit = low_px <= a["stop_px"]
@@ -431,6 +448,7 @@ class AlertTracker:
             self._update_excursion(a, high_px, low_px, stop_dist, sl_hit, tp_hit)
 
             resolved_now = False
+            resolved_timeout = False
             if sl_hit:
                 a["status"] = "SL HIT"
                 a["exit_px"] = a["stop_px"]
@@ -447,6 +465,15 @@ class AlertTracker:
                 raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
                 a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
                 resolved_now = True
+            elif is_timeout:
+                a["status"] = "TIMEOUT"
+                a["exit_px"] = round_tick(close_px)
+                a["exit_time_et"] = time_str
+                a["net_r"] = round(mtm_r - friction_r, 3)
+                raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+                resolved_now = True
+                resolved_timeout = True
             else:
                 a["net_r"] = round(mtm_r - friction_r, 3)
                 raw_pts = (close_px - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - close_px)
@@ -454,7 +481,7 @@ class AlertTracker:
 
             self._update_tp1_runner(
                 a, high_px, low_px, close_px, time_str,
-                sl_hit=sl_hit, tp_hit=tp_hit, is_timeout=False,
+                sl_hit=sl_hit, tp_hit=tp_hit, is_timeout=resolved_timeout,
                 mtm_r=mtm_r, friction_r=friction_r, reward_r=reward_r,
             )
 
@@ -480,14 +507,56 @@ class AlertTracker:
         close_px: float,
         time_str: str,
         trail_levels: dict[str, float] | None = None,
+        bar_end_epoch: float | None = None,
     ) -> list[dict[str, Any]]:
         r"""
-        Advance all OPEN alerts by one 1-minute bar. Returns the list of
-        alert records whose state changed (either floating R update or resolved).
+        Advance all OPEN 1-minute alerts by one 1-minute bar.
+        For `cadence == "1s"` alerts, NEVER evaluates 1m `high_px`/`low_px`
+        (which include pre-entry intrabar prices); uses `bar_end_epoch` + `close_px`
+        solely as a silent-tape timeout fallback once exact wall-clock horizon expires.
         """
         updated = []
         for a in self.alerts:
             if a["status"] != "OPEN":
+                continue
+
+            entry_ep = a.get("entry_epoch")
+            if bar_end_epoch is not None and entry_ep is not None and float(bar_end_epoch) <= float(entry_ep):
+                continue
+
+            # 1s alerts are owned by `update_on_1s_bar` so 1m bar high/low can never contaminate them
+            if str(a.get("cadence", "1m") or "1m") == "1s":
+                if bar_end_epoch is None or entry_ep is None:
+                    continue
+                elapsed_sec = max(0.0, float(bar_end_epoch) - float(entry_ep))
+                new_bars = int(elapsed_sec // 60.0)
+                if new_bars > int(a.get("bars_elapsed", 0)):
+                    a["bars_elapsed"] = new_bars
+                if elapsed_sec >= float(a["horizon_bars"]) * 60.0:
+                    stop_dist = max(a["stop_atr"] * a["atr_14"], 0.25)
+                    friction_r = self.slippage_pts / stop_dist
+                    reward_r = (a["target_atr"] / a["stop_atr"]) if a["stop_atr"] > 0 else 0.0
+                    mtm_r = (
+                        (close_px - a["entry_px"]) / stop_dist
+                        if a["side"] == "LONG"
+                        else (a["entry_px"] - close_px) / stop_dist
+                    )
+                    a["status"] = "TIMEOUT"
+                    a["exit_px"] = round_tick(close_px)
+                    a["exit_time_et"] = time_str
+                    a["net_r"] = round(mtm_r - friction_r, 3)
+                    raw_pts = (a["exit_px"] - a["entry_px"]) if a["side"] == "LONG" else (a["entry_px"] - a["exit_px"])
+                    a["net_pts"] = round(raw_pts - self.slippage_pts, 2)
+                    # Pass close_px only so 1m high/low never leak into runner BE/TP1
+                    self._update_tp1_runner(
+                        a, close_px, close_px, close_px, time_str,
+                        sl_hit=False, tp_hit=False, is_timeout=True,
+                        mtm_r=mtm_r, friction_r=friction_r, reward_r=reward_r,
+                    )
+                    self._handle_resolved(a)
+                    updated.append(dict(a))
+                elif new_bars > 0:
+                    updated.append(dict(a))
                 continue
 
             a["bars_elapsed"] += 1
@@ -874,7 +943,11 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
 
     # Step 1: Resolve/update previously opened alerts on this new bar
     trail_levels = {"ema9_2m": safe_float(row.get("ema9_2m", np.nan), np.nan)}
-    alert_updates = state.tracker.update_on_bar(high_px, low_px, close_px, time_hms, trail_levels=trail_levels)
+    alert_updates = state.tracker.update_on_bar(
+        high_px, low_px, close_px, time_hms,
+        trail_levels=trail_levels,
+        bar_end_epoch=float(ts_et.timestamp()),
+    )
 
     # Step 2: Regime Engine v2 inference
     reg_cfg = bundle["regime"]
@@ -1040,6 +1113,8 @@ def score_row(row_df: pd.DataFrame, mode: str = "REPLAY") -> dict[str, Any]:
             rec = state.tracker.register(
                 {
                     "mode": mode,
+                    "cadence": "1m",
+                    "entry_epoch": float(ts_et.timestamp()),
                     "spec_key": key,
                     "time_et": time_hms,
                     "trading_day": cur_tday,
@@ -1574,7 +1649,8 @@ async def websocket_nt8(ws: WebSocket):
                     l_1s = safe_float(bar_1s.get("l", c_1s), c_1s)
                     if c_1s > 0.0:
                         milestone_updates, tick_updates = state.tracker.update_on_1s_bar(
-                            h_1s, l_1s, c_1s, ts_1s_et.strftime("%H:%M:%S")
+                            h_1s, l_1s, c_1s, ts_1s_et.strftime("%H:%M:%S"),
+                            sec_epoch=float(ts_1s_et.timestamp()),
                         )
 
                 fired_1s = []

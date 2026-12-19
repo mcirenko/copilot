@@ -684,6 +684,8 @@ class Live1sSpecialistEngine:
             rec = tracker.register(
                 {
                     "mode": "LIVE_NT8",
+                    "cadence": "1s",
+                    "entry_epoch": float(sec_epoch),
                     "spec_key": key,
                     "time_et": ts_et.strftime("%H:%M:%S"),
                     "trading_day": self.ctx["trading_day"],

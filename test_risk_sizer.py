@@ -248,7 +248,13 @@ class TestRiskSizer(unittest.TestCase):
                 shutil.copy2(real_csv, tmp_csv_path)
                 with tmp_csv_path.open("r", encoding="utf-8") as cf:
                     orig_count = sum(1 for _ in cf) - 1
-                cs.state.tracker.update_on_bar(high_px=21025.0, low_px=20998.0, close_px=21022.0, time_str="10:16:00")
+                cs.state.tracker.update_on_1s_bar(
+                    high_px=21025.0,
+                    low_px=20998.0,
+                    close_px=21022.0,
+                    time_str="10:15:30",
+                    sec_epoch=float(rec_1s["entry_epoch"]) + 20.0,
+                )
                 with tmp_csv_path.open("r", encoding="utf-8") as f:
                     rows = list(csv.DictReader(f))
                 self.assertEqual(len(rows), orig_count + 1)
