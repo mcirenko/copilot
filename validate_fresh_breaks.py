@@ -31,8 +31,16 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 
-# Reuse verified ETL, feature engineering, barrier labeling, and utilities
-from train_regime_v2 import load_and_join_data, engineer_features
+# Reuse frozen canonical features & triggers from `features/`
+from features import (
+    COOLDOWN_BARS,
+    SLIPPAGE_PTS,
+    add_fresh_break_triggers,
+    add_v3_features,
+    debounce_mask_by_day,
+    engineer_features,
+    load_and_join_data,
+)
 from train_trend_specialists import (
     filter_trading_windows,
     STOP_ATR,
@@ -40,42 +48,13 @@ from train_trend_specialists import (
     HORIZON_BARS,
 )
 from train_trend_specialists_v3 import (
-    add_v3_features,
     add_true_barrier_labels,
-    debounce_mask_by_day,
     calc_profit_factor,
-    COOLDOWN_BARS,
-    SLIPPAGE_PTS,
 )
 
 DATA_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot\data")
 MODEL_OUT = DATA_DIR / "fresh_break_specialists_v1.joblib"
 N_BLOCKS = 5  # 5 chronological blocks -> 4 expanding walk-forward test folds
-
-
-def add_fresh_break_triggers(df: pd.DataFrame) -> pd.DataFrame:
-    """Identify and debounce pure Fresh Break triggers (no pullback rejections)."""
-    long_fresh = (
-        (df["bull_stack"] == 1)
-        & ((df["bars_in_bull_stack"] <= 2) | (df["fresh_bull_5m_break"] == 1))
-        & (df["close"] > df["ema9_1m"])
-        & (df["close"] > df["ema9_2m"])
-    )
-    short_fresh = (
-        (df["bear_stack"] == 1)
-        & ((df["bars_in_bear_stack"] <= 2) | (df["fresh_bear_5m_break"] == 1))
-        & (df["close"] < df["ema9_1m"])
-        & (df["close"] < df["ema9_2m"])
-    )
-
-    trig_df = pd.DataFrame(
-        {
-            "long_fb": debounce_mask_by_day(long_fresh, df["trading_day"], COOLDOWN_BARS),
-            "short_fb": debounce_mask_by_day(short_fresh, df["trading_day"], COOLDOWN_BARS),
-        },
-        index=df.index,
-    )
-    return pd.concat([df, trig_df], axis=1)
 
 
 def make_expanding_folds(days: list[str], n_blocks: int = N_BLOCKS) -> list[tuple[set[str], set[str], str]]:

@@ -10,12 +10,14 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 from pathlib import Path
 import py_compile
 import tempfile
 import unittest
 
+import numpy as np
 import pandas as pd
 
 from live_feature_engine import LiveFeatureEngine
@@ -279,6 +281,112 @@ class TestVoiceAndTape(unittest.TestCase):
         self.assertIn('EsSymbol = "AUTO";', cs_txt)
         self.assertIn('YmSymbol = "AUTO";', cs_txt)
         self.assertIn("ResolveSecondarySymbol", cs_txt)
+
+    def test_9_production_import_boundary_guard(self):
+        r"""Ensure NO production module or `features/` file imports from research/training scripts."""
+        base = Path(__file__).resolve().parent
+        prod_files = [
+            base / "copilot_server.py",
+            base / "live_feature_engine.py",
+            base / "live_1s_engine.py",
+            base / "pivot_retest_features.py",
+            base / "short_mr_v2_features.py",
+            base / "intraday_levels.py",
+            base / "analytics_engine.py",
+            base / "feedback_store.py",
+            base / "weekly_audit.py",
+            base / "specialist_registry.py",
+            base / "risk_sizer.py",
+            base / "live_tape.py",
+            base / "news_calendar.py",
+            base / "news_wire.py",
+            base / "voice_journal.py",
+            base / "features" / "__init__.py",
+            base / "features" / "core.py",
+            base / "features" / "indicators.py",
+            base / "features" / "triggers.py",
+        ]
+        forbidden_prefixes = ("train_", "optimize_", "validate_", "research_", "promote_")
+        violations = []
+        for path in prod_files:
+            py_compile.compile(str(path), doraise=True)
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith(forbidden_prefixes):
+                    violations.append(f"{path.name}: from {node.module} import ...")
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith(forbidden_prefixes):
+                            violations.append(f"{path.name}: import {alias.name}")
+        self.assertEqual(violations, [], f"Production imports research scripts:\n" + "\n".join(violations))
+
+    def test_10_shared_indicator_parity_across_etl_1m_and_1s(self):
+        r"""Verify exact ATR, EMA, and VWAP parity across ETL, 1m engine, and 1s engine."""
+        from etl_1min import add_globex_vwap_and_atr, add_mtf_emas
+        from live_1s_engine import Live1sSpecialistEngine
+        from live_feature_engine import _compute_symbol_base_indicators
+
+        # Build 120 realistic 1m NQ bars spanning 2 hours
+        idx = pd.date_range("2026-12-16 09:00", periods=120, freq="1min", tz="America/New_York")
+        rng = np.random.default_rng(42)
+        close = 25000.0 + np.cumsum(rng.normal(0.0, 4.0, size=len(idx)))
+        high = close + rng.uniform(1.0, 6.0, size=len(idx))
+        low = close - rng.uniform(1.0, 6.0, size=len(idx))
+        open_ = np.r_[close[0], close[:-1]]
+        vol = rng.integers(100, 1500, size=len(idx)).astype(float)
+
+        raw = pd.DataFrame({
+            "bar_end_et": idx,
+            "open": open_,
+            "high": high,
+            "low": low,
+            "close": close,
+            "volume": vol,
+        })
+
+        etl_df = add_globex_vwap_and_atr(add_mtf_emas(raw.copy()))
+        live_df = _compute_symbol_base_indicators(raw.copy(), is_nq=True)
+
+        # After the first 5m boundary (bar 5+), ETL and 1m engine must match bit-for-bit
+        for col in ("atr_14", "ema9_1m", "ema20_1m", "ema9_2m", "ema20_2m", "ema9_5m", "ema20_5m", "vwap", "vwap_std"):
+            diff = float(np.max(np.abs(etl_df[col].iloc[5:].to_numpy() - live_df[col].iloc[5:].to_numpy())))
+            self.assertLess(diff, 1e-12, f"ETL vs 1m mismatch on {col}: {diff}")
+
+        # Verify 1s engine update_1m_context matches 1m & ETL bit-for-bit on latest bar
+        dummy_bundle = {
+            "config": {},
+            "specialists_1s": {
+                "short_ema9_pb_1s": {
+                    "title": "Test", "side": "SHORT", "tier": "LIVE", "note": "",
+                    "stop_atr": 1.0, "target_atr": 1.5, "thr_alert": 0.5, "thr_a_plus": 0.6,
+                    "features": ["atr_14"], "model": None,
+                }
+            },
+        }
+        eng_1s = Live1sSpecialistEngine(dummy_bundle)
+        row_df = pd.DataFrame([{"bar_end_et": idx[-1]}])
+        eng_1s.update_1m_context(raw.to_dict("records"), row_df)
+        self.assertIsNotNone(eng_1s.ctx)
+        self.assertLess(abs(eng_1s.ctx["atr_14"] - float(live_df["atr_14"].iloc[-1])), 1e-12)
+        self.assertLess(abs(eng_1s.ctx["ema9_1m"] - float(live_df["ema9_1m"].iloc[-1])), 1e-12)
+        self.assertLess(abs(eng_1s.ctx["ema9_5m"] - float(live_df["ema9_5m"].iloc[-1])), 1e-12)
+        self.assertLess(abs(eng_1s.ctx["vwap_std"] - float(live_df["vwap_std"].iloc[-1])), 1e-12)
+
+        # Verify tiny-range (< 0.25) bars do NOT distort raw atr_14 in 1s engine, yet ratios stay finite
+        tiny = pd.DataFrame({
+            "bar_end_et": idx[:50],
+            "open": np.full(50, 25000.0),
+            "high": np.full(50, 25000.05),
+            "low": np.full(50, 25000.0),
+            "close": np.full(50, 25000.02),
+            "volume": np.full(50, 10.0),
+        })
+        live_tiny = _compute_symbol_base_indicators(tiny.copy(), is_nq=True)
+        eng_1s.update_1m_context(tiny.to_dict("records"), pd.DataFrame([{"bar_end_et": idx[49]}]))
+        self.assertLess(abs(eng_1s.ctx["atr_14"] - float(live_tiny["atr_14"].iloc[-1])), 1e-12)
+        self.assertLess(eng_1s.ctx["atr_14"], 0.25)
+        self.assertTrue(np.isfinite(eng_1s.ctx["ema_spread_1m_atr"]))
+        self.assertTrue(np.isfinite(eng_1s.ctx["ema_spread_5m_atr"]))
 
 
 if __name__ == "__main__":

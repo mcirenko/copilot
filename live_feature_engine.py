@@ -25,12 +25,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from features import (
+    add_base_1m_indicators,
+    add_fresh_break_triggers,
+    add_mr_features_and_triggers,
+    engineer_features,
+)
 from intraday_levels import add_intraday_level_columns
 from pivot_retest_features import add_pivot_retest_features_and_triggers
 from short_mr_v2_features import add_short_mr_v2_trigger
-from train_regime_v2 import engineer_features
-from validate_fresh_breaks import add_fresh_break_triggers
-from optimize_mean_reversion import add_mr_features_and_triggers
 
 MAX_BARS_PER_SYMBOL = 3000  # Covers 2+ full 23h Globex + RTH sessions (ensures complete ETH PDH/PDL)
 
@@ -49,63 +52,21 @@ BURST_BASE_COLS = [
 
 def _compute_symbol_base_indicators(df: pd.DataFrame, is_nq: bool) -> pd.DataFrame:
     r"""
-    Compute base 1-minute structural indicators (ATR-14, MTF 1m/2m/5m EMAs,
-    and Globex session VWAP + std bands) matching `etl_1min.py`.
+    Compute canonical base 1-minute structural indicators (ATR-14, MTF 1m/2m/5m
+    EMAs, and Globex session VWAP + std bands) via `features.indicators`.
     """
     df = df.sort_values("bar_end_et").drop_duplicates(subset=["bar_end_et"], keep="last").reset_index(drop=True)
-
-    # Globex trading_day: +6h shift maps 18:00 ET open to the next calendar day
-    df["trading_day"] = (df["bar_end_et"] + pd.Timedelta(hours=6)).dt.strftime("%Y-%m-%d")
-
-    # Wilder's 14-period ATR
-    prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            (df["high"] - df["low"]).abs(),
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    df["atr_14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=1).mean()
-
-    # 1-minute EMAs
-    df["ema9_1m"] = df["close"].ewm(span=9, adjust=False).mean()
-    df["ema20_1m"] = df["close"].ewm(span=20, adjust=False).mean()
-
-    # Zero-lookahead higher-timeframe EMAs (2m for NQ, 5m for all symbols)
-    ts_close = df.set_index("bar_end_et")["close"]
-    tfs = (2, 5) if is_nq else (5,)
-    for tf in tfs:
-        htf = ts_close.resample(f"{tf}min", closed="right", label="right").last().dropna()
-        e9 = htf.ewm(span=9, adjust=False).mean().reindex(ts_close.index, method="ffill")
-        e20 = htf.ewm(span=20, adjust=False).mean().reindex(ts_close.index, method="ffill")
-        df[f"ema9_{tf}m"] = e9.bfill().values
-        df[f"ema20_{tf}m"] = e20.bfill().values
-
-    # Globex VWAP & volume-weighted standard deviation bands (NQ only)
+    df = add_base_1m_indicators(
+        df,
+        tfs=(1, 2, 5) if is_nq else (1, 5),
+        spans=(9, 20),
+        bfill_htf=True,
+        include_vwap=is_nq,
+        vwap_bands=(1, 2),
+        fill_zero_vol=True,
+    )
     if is_nq:
-        tp = (df["high"] + df["low"] + df["close"]) / 3.0
-        vol = df["volume"].clip(lower=0.0)
-        pv = tp * vol
-        pv2 = (tp ** 2) * vol
-
-        cum_v = vol.groupby(df["trading_day"]).cumsum().replace(0, np.nan)
-        cum_pv = pv.groupby(df["trading_day"]).cumsum()
-        cum_pv2 = pv2.groupby(df["trading_day"]).cumsum()
-
-        vwap = (cum_pv / cum_v).ffill().fillna(df["close"])
-        var = ((cum_pv2 / cum_v) - (vwap ** 2)).clip(lower=0.0).fillna(0.0)
-        vwap_std = np.sqrt(var)
-
-        df["vwap"] = vwap
-        df["vwap_std"] = vwap_std
-        df["vwap_up1"] = vwap + vwap_std
-        df["vwap_dn1"] = vwap - vwap_std
-        df["vwap_up2"] = vwap + 2.0 * vwap_std
-        df["vwap_dn2"] = vwap - 2.0 * vwap_std
         df = add_intraday_level_columns(df)
-
     return df
 
 

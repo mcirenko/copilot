@@ -255,12 +255,7 @@ def get_model_candidates() -> list[tuple[str, str, callable]]:
     return candidates
 
 
-def score_model(model, X: pd.DataFrame, task_type: str) -> np.ndarray:
-    """Return continuous ranking score (probability for clf, predicted Net-R for reg)."""
-    X_clean = X.replace([np.inf, -np.inf], np.nan)
-    if task_type == "clf":
-        return model.predict_proba(X_clean)[:, 1]
-    return model.predict(X_clean)
+from features.core import score_model
 
 
 def main():

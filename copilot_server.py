@@ -46,6 +46,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from analytics_engine import compute_analytics
+from features import (
+    add_fresh_break_triggers,
+    add_mr_features_and_triggers,
+    add_v3_features,
+    engineer_features,
+    load_and_join_data,
+    score_model,
+)
 from feedback_store import FEATURE_LABELS, FeedbackStore, format_feature_label
 from intraday_levels import (
     TP1_TREND_SHORT_SPECS,
@@ -60,8 +68,6 @@ from live_feature_engine import LiveFeatureEngine
 from live_tape import LiveTapeRecorder
 from news_calendar import NewsCalendarManager
 from news_wire import BreakingNewsWire
-from optimize_fresh_breaks import score_model
-from optimize_mean_reversion import add_mr_features_and_triggers
 from pivot_retest_features import add_pivot_retest_features_and_triggers
 from short_mr_v2_features import add_short_mr_v2_trigger
 from risk_sizer import (
@@ -70,9 +76,6 @@ from risk_sizer import (
     normalize_risk_config,
     save_risk_config,
 )
-from train_regime_v2 import engineer_features, load_and_join_data
-from train_trend_specialists_v3 import add_v3_features
-from validate_fresh_breaks import add_fresh_break_triggers
 from voice_journal import SETUP_AND_TRADE_TAGS, VoiceJournalManager
 
 BASE_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot")

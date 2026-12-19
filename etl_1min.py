@@ -3,6 +3,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from features.indicators import (
+    compute_globex_vwap,
+    compute_mtf_emas,
+    compute_trading_day,
+    compute_wilder_atr,
+)
+
 SRC_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\quant4\data")
 OUT_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot\data")
 
@@ -27,58 +34,22 @@ def back_adjust_rolls(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def add_mtf_emas(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute 1m, 2m, and 5m EMA 9 & 20 using bar-end timestamps (zero lookahead)."""
-    df = df.set_index("bar_end_et")
-
-    # 1-minute EMAs
-    df["ema9_1m"] = df["close"].ewm(span=9, adjust=False).mean()
-    df["ema20_1m"] = df["close"].ewm(span=20, adjust=False).mean()
-
-    # 2-minute and 5-minute EMAs (closed='right', label='right' matches bar_end_et)
-    for tf, label in [("2min", "2m"), ("5min", "5m")]:
-        res = df["close"].resample(tf, closed="right", label="right").last().dropna()
-        ema9 = res.ewm(span=9, adjust=False).mean()
-        ema20 = res.ewm(span=20, adjust=False).mean()
-        df[f"ema9_{label}"] = ema9.reindex(df.index, method="ffill")
-        df[f"ema20_{label}"] = ema20.reindex(df.index, method="ffill")
-
-    return df.reset_index()
+    r"""Compute 1m, 2m, and 5m EMA 9 & 20 using bar-end timestamps (zero lookahead)."""
+    df = df.copy()
+    for col, ser in compute_mtf_emas(df, tfs=(1, 2, 5), spans=(9, 20), bfill_htf=False).items():
+        df[col] = ser
+    return df
 
 
 def add_globex_vwap_and_atr(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute session-reset Globex VWAP (18:00 ET) with 1/2/3 std dev bands and ATR(14)."""
-    # Shift +6h so 18:00 ET belongs to the next calendar day's trading session
-    df["trading_day"] = (df["bar_end_et"] + pd.Timedelta(hours=6)).dt.strftime("%Y-%m-%d")
-
-    tp = (df["high"] + df["low"] + df["close"]) / 3.0
-    pv = tp * df["volume"]
-    pv2 = (tp ** 2) * df["volume"]
-
-    grp = df.groupby("trading_day", sort=False)
-    cum_vol = grp["volume"].cumsum().replace(0, np.nan)
-    cum_pv = pv.groupby(df["trading_day"], sort=False).cumsum()
-    cum_pv2 = pv2.groupby(df["trading_day"], sort=False).cumsum()
-
-    df["vwap"] = cum_pv / cum_vol
-    var = (cum_pv2 / cum_vol) - (df["vwap"] ** 2)
-    df["vwap_std"] = np.sqrt(np.maximum(var, 0.0))
-
-    for k in (1, 2, 3):
-        df[f"vwap_up{k}"] = df["vwap"] + k * df["vwap_std"]
-        df[f"vwap_dn{k}"] = df["vwap"] - k * df["vwap_std"]
-
-    # 1-minute Wilder ATR(14)
-    prev_close = df["close"].shift(1)
-    tr = pd.concat(
-        [
-            df["high"] - df["low"],
-            (df["high"] - prev_close).abs(),
-            (df["low"] - prev_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    df["atr_14"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
-
+    r"""Compute session-reset Globex VWAP (18:00 ET) with 1/2/3 std dev bands and ATR(14)."""
+    df = df.copy()
+    df["trading_day"] = compute_trading_day(df["bar_end_et"])
+    for col, ser in compute_globex_vwap(
+        df, trading_day=df["trading_day"], bands=(1, 2, 3), fill_zero_vol=True
+    ).items():
+        df[col] = ser
+    df["atr_14"] = compute_wilder_atr(df, period=14)
     return df
 
 

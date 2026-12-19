@@ -12,6 +12,7 @@
 ## 2. Repository & Architecture Map
 
 ### Core Runtime (Python)
+- `features/` (`indicators.py`, `core.py`, `triggers.py`) — Frozen canonical base indicators (Wilder `atr_14`, MTF 1m/2m/5m EMAs, 5m SMA 54, Globex VWAP), 1m structural, intermarket, 1s rollup, sub-minute burst, trigger, and `score_model` primitives. Production runtime & `etl_1min.py` import strictly from `features/` (never from `train_*` / `optimize_*` / `validate_*` / `research_*` scripts); research scripts import from `features/`.
 - `copilot_server.py` — FastAPI + Uvicorn sidecar. Runs Regime Engine v2 + 1m specialists (`score_row`), tracks live/replay alert outcomes (`AlertTracker`), manages `/ws/nt8` and `/ws/ui` (with `session_sync` hydration), and persists feedback/alert logs.
 - `live_feature_engine.py` — Builds real-time 3-index (NQ, ES, YM) 1m + rolled-up 1s microstructure features from NT8 live/warmup bars (3,000-bar rolling buffer for full ETH PDH/PDL), using split 15m structural vs. 65s order-flow `merge_asof` tolerances.
 - `pivot_retest_features.py` — Shared zero-lookahead 5m SMA 54, VWAP band-width (`vwap_std_atr`), intraday magnet-distance, and swing-pivot break/retest-hold (`long_pivot_retest`) feature & trigger module imported identically by training, replay, and live NT8 engines.

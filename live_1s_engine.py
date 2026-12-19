@@ -16,6 +16,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from features.indicators import add_base_1m_indicators, safe_atr_denom
 from intraday_levels import (
     TP1_TREND_SHORT_SPECS,
     add_intraday_level_columns,
@@ -107,20 +108,32 @@ class Live1sSpecialistEngine:
             .drop_duplicates("bar_end_et", keep="last")
             .reset_index(drop=True)
         )
-        df["tday"] = (df["bar_end_et"] + pd.Timedelta(hours=6)).dt.strftime("%Y-%m-%d")
-
-        # 1m ATR(14), relative ATR(30), EMAs, RSI(14)
-        prev_c = df["close"].shift(1)
-        tr = pd.concat(
-            [(df["high"] - df["low"]).abs(), (df["high"] - prev_c).abs(), (df["low"] - prev_c).abs()],
-            axis=1,
-        ).max(axis=1)
-        atr_s = tr.ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean().clip(lower=0.25)
+        # Canonical base 1m indicators (Wilder ATR-14, 1m/2m/5m EMAs, 5m SMA 54, Globex VWAP)
+        df = add_base_1m_indicators(
+            df,
+            tfs=(1, 2, 5),
+            spans=(9, 20),
+            extra_5m_spans=(40,),
+            include_5m_sma54=True,
+            bfill_htf=True,
+            include_vwap=True,
+            vwap_bands=(1, 2),
+            fill_zero_vol=True,
+            warn_missing_vol_label="[1s Engine WARN]",
+        )
+        atr_s = df["atr_14"]
+        atr_denom_s = safe_atr_denom(atr_s)
         atr_med30 = atr_s.rolling(30, min_periods=10).median().replace(0, np.nan)
         atr_rel_30 = float(atr_s.iloc[-1] / atr_med30.iloc[-1]) if pd.notna(atr_med30.iloc[-1]) else np.nan
 
-        ema9_1m = df["close"].ewm(span=9, adjust=False).mean()
-        ema20_1m = df["close"].ewm(span=20, adjust=False).mean()
+        ema9_1m = df["ema9_1m"]
+        ema20_1m = df["ema20_1m"]
+        ema9_2m = df["ema9_2m"]
+        ema20_2m = df["ema20_2m"]
+        ema9_5m = df["ema9_5m"]
+        ema20_5m = df["ema20_5m"]
+        ema40_5m = df["ema40_5m"]
+        sma54_5m = df["sma54_5m"]
 
         delta = df["close"].diff()
         up = delta.clip(lower=0.0).ewm(alpha=1.0 / 14.0, adjust=False, min_periods=14).mean()
@@ -136,19 +149,8 @@ class Live1sSpecialistEngine:
         bull_div_recent = float(bull_div_raw.tail(10).max())
         bear_div_recent = float(bear_div_raw.tail(10).max())
 
-        # 2m and 5m HTF EMAs + 5m EMA 40 + 5m SMA 54
-        idx_df = df.set_index("bar_end_et")
-        c2 = idx_df["close"].resample("2min", closed="right", label="right").last().dropna()
-        ema9_2m = c2.ewm(span=9, adjust=False).mean().reindex(idx_df.index, method="ffill").bfill()
-        ema20_2m = c2.ewm(span=20, adjust=False).mean().reindex(idx_df.index, method="ffill").bfill()
-
-        c5 = idx_df["close"].resample("5min", closed="right", label="right").last().dropna()
-        ema9_5m = c5.ewm(span=9, adjust=False).mean().reindex(idx_df.index, method="ffill").bfill()
-        ema20_5m = c5.ewm(span=20, adjust=False).mean().reindex(idx_df.index, method="ffill").bfill()
-        ema40_5m = c5.ewm(span=40, adjust=False).mean().reindex(idx_df.index, method="ffill").bfill()
-        sma54_5m = c5.rolling(54).mean().reindex(idx_df.index, method="ffill")
-
         atr_val = float(atr_s.iloc[-1])
+        atr_denom = float(atr_denom_s.iloc[-1])
         c_val = float(df["close"].iloc[-1])
         h_val = float(df["high"].iloc[-1])
         l_val = float(df["low"].iloc[-1])
@@ -160,14 +162,14 @@ class Live1sSpecialistEngine:
         e20_5m_v = float(ema20_5m.iloc[-1])
         e40_5m_v = float(ema40_5m.iloc[-1])
 
-        spread_1m = float((e9_1m_v - e20_1m_v) / atr_val)
-        spread_2m = float((e9_2m_v - e20_2m_v) / atr_val)
-        spread_5m_s = (ema9_5m.to_numpy() - ema20_5m.to_numpy()) / atr_s.to_numpy()
+        spread_1m = float((e9_1m_v - e20_1m_v) / atr_denom)
+        spread_2m = float((e9_2m_v - e20_2m_v) / atr_denom)
+        spread_5m_s = (ema9_5m.to_numpy() - ema20_5m.to_numpy()) / atr_denom_s.to_numpy()
         spread_5m = float(spread_5m_s[-1])
         spread_5m_chg5 = float(spread_5m_s[-1] - spread_5m_s[-6]) if len(spread_5m_s) >= 6 else 0.0
 
-        ema9_slope10_1m = float((e9_1m_v - float(ema9_1m.iloc[-11])) / atr_val) if len(ema9_1m) >= 11 else np.nan
-        ema9_slope3_5m = float((e9_5m_v - float(ema9_5m.iloc[-16])) / atr_val) if len(ema9_5m) >= 16 else np.nan
+        ema9_slope10_1m = float((e9_1m_v - float(ema9_1m.iloc[-11])) / atr_denom) if len(ema9_1m) >= 11 else np.nan
+        ema9_slope3_5m = float((e9_5m_v - float(ema9_5m.iloc[-16])) / atr_denom) if len(ema9_5m) >= 16 else np.nan
 
         # Bear & Bull stacks + consecutive bars in bull stack
         e9_1_arr, e20_1_arr = ema9_1m.to_numpy(), ema20_1m.to_numpy()
@@ -208,20 +210,9 @@ class Live1sSpecialistEngine:
         else:
             overlap_ratio_15 = np.nan
 
-        # Globex VWAP & VWAP Z slope5 (computed directly on df for zero-skew parity)
-        tp = (df["high"] + df["low"] + df["close"]) / 3.0
-        if "volume" in df.columns:
-            vol = pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).clip(lower=0.0)
-        elif "v" in df.columns:
-            vol = pd.to_numeric(df["v"], errors="coerce").fillna(0.0).clip(lower=0.0)
-        else:
-            print("[1s Engine WARN] Missing volume column ('volume'/'v') in nq_bars; falling back to unweighted VWAP.")
-            vol = pd.Series(1.0, index=df.index)
-        cum_v = vol.groupby(df["tday"]).cumsum().replace(0, np.nan)
-        cum_pv = (tp * vol).groupby(df["tday"]).cumsum()
-        cum_pv2 = ((tp ** 2) * vol).groupby(df["tday"]).cumsum()
-        vwap_s = (cum_pv / cum_v).ffill().fillna(df["close"])
-        vwap_std_s = np.sqrt(((cum_pv2 / cum_v) - (vwap_s ** 2)).clip(lower=0.0).fillna(0.0))
+        # Globex VWAP & VWAP Z slope5 (from canonical add_base_1m_indicators)
+        vwap_s = df["vwap"]
+        vwap_std_s = df["vwap_std"]
         vwap_z_s = (df["close"] - vwap_s) / vwap_std_s.replace(0, np.nan)
 
         vwap = _safe_float(row.get("vwap", float(vwap_s.iloc[-1])), float(vwap_s.iloc[-1]))
@@ -237,8 +228,8 @@ class Live1sSpecialistEngine:
         vwap_up2, vwap_dn2 = vwap + 2.0 * vwap_std, vwap - 2.0 * vwap_std
 
         # Current Globex session range, Daily ATR bounds, and Pillar 1 intraday levels
-        cur_tday = df["tday"].iloc[-1]
-        today_df = df[df["tday"] == cur_tday]
+        cur_tday = df["trading_day"].iloc[-1]
+        today_df = df[df["trading_day"] == cur_tday]
         sess_hi = float(today_df["high"].max())
         sess_lo = float(today_df["low"].min())
         atr_used_pct = (
@@ -258,7 +249,7 @@ class Live1sSpecialistEngine:
             tmp_l = add_intraday_level_columns(
                 pd.DataFrame({
                     "bar_end_et": df["bar_end_et"],
-                    "trading_day": df["tday"],
+                    "trading_day": df["trading_day"],
                     "high": df["high"],
                     "low": df["low"],
                     "vwap": vwap_s,
@@ -292,21 +283,21 @@ class Live1sSpecialistEngine:
             e20_1m_v, e9_2m_v, e20_2m_v, e9_5m_v, e20_5m_v, e40_5m_v,
             vwap, vwap_dn1, vwap_dn2, lvl_eth_pdh, lvl_eth_pdl, datr_80_lo, datr_100_lo,
         ]
-        sup_dists = [(c_val - lv) / atr_val for lv in sup_levels if np.isfinite(lv) and ((c_val - lv) / atr_val) > 0.05]
+        sup_dists = [(c_val - lv) / atr_denom for lv in sup_levels if np.isfinite(lv) and ((c_val - lv) / atr_denom) > 0.05]
         room_to_support = float(min(min(sup_dists), 8.0)) if sup_dists else 8.0
 
         res_levels = [
             e20_1m_v, e9_2m_v, e20_2m_v, e9_5m_v, e20_5m_v, e40_5m_v,
             vwap, vwap_up1, vwap_up2, lvl_eth_pdh, lvl_eth_pdl, lvl_onh, lvl_ibh, datr_80_hi, datr_100_hi,
         ]
-        res_dists = [(lv - c_val) / atr_val for lv in res_levels if np.isfinite(lv) and ((lv - c_val) / atr_val) > 0.05]
+        res_dists = [(lv - c_val) / atr_denom for lv in res_levels if np.isfinite(lv) and ((lv - c_val) / atr_denom) > 0.05]
         room_to_resistance = float(min(min(res_dists), 8.0)) if res_dists else 8.0
 
         # Intraday magnet distance features for long_5m_ema9_dip_1s
-        dist_onh_atr = float((lvl_onh - c_val) / atr_val) if np.isfinite(lvl_onh) else np.nan
-        dist_onl_atr = float((c_val - lvl_onl) / atr_val) if np.isfinite(lvl_onl) else np.nan
-        dist_pdh_atr = float((lvl_eth_pdh - c_val) / atr_val) if np.isfinite(lvl_eth_pdh) else np.nan
-        dist_pdl_atr = float((c_val - lvl_eth_pdl) / atr_val) if np.isfinite(lvl_eth_pdl) else np.nan
+        dist_onh_atr = float((lvl_onh - c_val) / atr_denom) if np.isfinite(lvl_onh) else np.nan
+        dist_onl_atr = float((c_val - lvl_onl) / atr_denom) if np.isfinite(lvl_onl) else np.nan
+        dist_pdh_atr = float((lvl_eth_pdh - c_val) / atr_denom) if np.isfinite(lvl_eth_pdh) else np.nan
+        dist_pdl_atr = float((c_val - lvl_eth_pdl) / atr_denom) if np.isfinite(lvl_eth_pdl) else np.nan
         above_onh = 1.0 if (np.isfinite(lvl_onh) and c_val > lvl_onh) else 0.0
         above_pdh = 1.0 if (np.isfinite(lvl_eth_pdh) and c_val > lvl_eth_pdh) else 0.0
 
@@ -369,7 +360,7 @@ class Live1sSpecialistEngine:
             "ema_spread_5m_chg5": spread_5m_chg5,
             "ema9_slope10_1m": ema9_slope10_1m,
             "ema9_slope3_5m": ema9_slope3_5m,
-            "dist_ema9_5m": float((c_val - e9_5m_v) / atr_val),
+            "dist_ema9_5m": float((c_val - e9_5m_v) / atr_denom),
             "dist_onh_atr": dist_onh_atr,
             "dist_onl_atr": dist_onl_atr,
             "dist_pdh_atr": dist_pdh_atr,

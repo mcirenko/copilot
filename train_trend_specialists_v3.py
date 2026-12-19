@@ -44,8 +44,16 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 
-# Reuse the base 1m/1s loader, structural features, window filter, and DuckDB burst extractor
-from train_regime_v2 import load_and_join_data, engineer_features
+# Reuse frozen canonical features & utilities from `features/`
+from features.core import (
+    COOLDOWN_BARS,
+    SLIPPAGE_PTS,
+    add_v3_features,
+    debounce_mask_by_day,
+    engineer_features,
+    extract_subminute_bursts,
+    load_and_join_data,
+)
 from train_trend_specialists import (
     filter_trading_windows,
     STOP_ATR,
@@ -53,107 +61,10 @@ from train_trend_specialists import (
     HORIZON_BARS,
     TRAIN_FRAC,
 )
-from train_trend_specialists_v2 import extract_subminute_bursts
 
 DATA_DIR = Path(r"C:\Users\Freedom\Documents\Business\Trading\quants\copilot\data")
 REGIME_MODEL_PATH = DATA_DIR / "regime_model_v2.joblib"
 SPECIALIST_OUT = DATA_DIR / "trend_specialists_v3.joblib"
-
-# Execution realism & trigger spacing parameters
-COOLDOWN_BARS = 3      # Minimum 1-minute bars between discrete triggers on the same side
-SLIPPAGE_PTS = 0.50    # 2 ticks round-trip friction on NQ (0.25 pt/tick)
-
-
-def add_v3_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """
-    Merge 5s/15s/30s sub-minute order flow bursts and compute setup-timing +
-    trigger-candle geometry features in a single defragmented pd.concat pass.
-    """
-    print("Extracting 5s/15s/30s sub-minute order flow bursts via DuckDB...")
-    for sym, pfx in [("NQ", "nq_b_"), ("ES", "es_b_"), ("YM", "ym_b_")]:
-        burst_df = extract_subminute_bursts(sym, pfx)
-        df = df.merge(burst_df, on="bar_end_et", how="left")
-
-    new_data = {}
-
-    # 1. Sub-minute order flow acceleration & tape-speed burst share
-    for pfx, m_pfx in [("nq_b_", "nq_m_"), ("es_b_", "es_m_"), ("ym_b_", "ym_m_")]:
-        # Positive = order flow is accelerating in the final 15s vs full 60s
-        new_data[f"{pfx}dlt_accel_15s_vs_60s"] = df[f"{pfx}dlt_ratio_15s"] - df[f"{m_pfx}delta_ratio_1m"]
-        # >0.25 means tape speed is concentrated in the final 15 seconds of the bar
-        new_data[f"{pfx}ntr_share_15s"] = df[f"{pfx}ntr_15s"] / df[f"{m_pfx}ntr_1m"].replace(0, np.nan)
-
-    # Intermarket 15-second burst alignment (-3 to +3) and flow divergence
-    new_data["idx_burst_align_15s"] = (
-        np.sign(df["nq_b_dlt_ratio_15s"].fillna(0))
-        + np.sign(df["es_b_dlt_ratio_15s"].fillna(0))
-        + np.sign(df["ym_b_dlt_ratio_15s"].fillna(0))
-    )
-    new_data["nq_minus_es_burst_15s"] = df["nq_b_dlt_ratio_15s"] - df["es_b_dlt_ratio_15s"]
-    new_data["nq_minus_ym_burst_15s"] = df["nq_b_dlt_ratio_15s"] - df["ym_b_dlt_ratio_15s"]
-
-    # 2. Setup freshness: consecutive bars spent in bull_stack / bear_stack
-    for col, out_col in [("bull_stack", "bars_in_bull_stack"), ("bear_stack", "bars_in_bear_stack")]:
-        s = df[col]
-        new_data[out_col] = s.groupby((s != s.shift()).cumsum()).cumsum()
-
-    # Fresh 5m EMA 9 cross within the last 3 bars
-    above_5m = (df["close"] > df["ema9_5m"]).astype(int)
-    new_data["fresh_bull_5m_break"] = ((above_5m == 1) & (above_5m.shift(3) == 0)).astype(int)
-    new_data["fresh_bear_5m_break"] = ((above_5m == 0) & (above_5m.shift(3) == 1)).astype(int)
-
-    # 3. Trigger candle geometry (critical for separating clean rejections from climaxes)
-    bar_rng = (df["high"] - df["low"]).replace(0, np.nan)
-    atr = df["atr_14"].replace(0, np.nan)
-    body = (df["close"] - df["open"]).abs()
-    upper_wick = df["high"] - np.maximum(df["open"], df["close"])
-    lower_wick = np.minimum(df["open"], df["close"]) - df["low"]
-
-    new_data["bar_range_atr"] = bar_rng / atr
-    new_data["body_ratio"] = body / bar_rng
-    new_data["upper_wick_ratio"] = upper_wick / bar_rng
-    new_data["lower_wick_ratio"] = lower_wick / bar_rng
-    # Close location inside the bar: 1.0 = closed at high, 0.0 = closed at low
-    new_data["close_pos_in_bar"] = (df["close"] - df["low"]) / bar_rng
-
-    # 4. Regime Classifier v2 probabilities injected cleanly in the same concat
-    print(f"Scoring regime probabilities using {REGIME_MODEL_PATH.name}...")
-    reg_bundle = joblib.load(REGIME_MODEL_PATH)
-    reg_probs = reg_bundle["model"].predict_proba(df[reg_bundle["features"]])
-    new_data["prob_chop"] = reg_probs[:, 0]
-    new_data["prob_trend_up"] = reg_probs[:, 1]
-    new_data["prob_trend_down"] = reg_probs[:, 2]
-
-    # Single defragmented concat
-    df = pd.concat([df, pd.DataFrame(new_data, index=df.index)], axis=1)
-
-    # Collect all newly added burst + timing + candle + regime feature names
-    added_cols = []
-    for pfx in ("nq_b_", "es_b_", "ym_b_"):
-        added_cols += [
-            f"{pfx}dlt_ratio_5s", f"{pfx}dlt_ratio_15s", f"{pfx}dlt_ratio_30s",
-            f"{pfx}large_ntr_15s", f"{pfx}spread_15s",
-        ]
-    added_cols += list(new_data.keys())
-    return df, added_cols
-
-
-def debounce_mask_by_day(mask: pd.Series, days: pd.Series, cooldown: int) -> np.ndarray:
-    """Enforce a minimum `cooldown` bar gap between consecutive True signals per trading_day."""
-    out = np.zeros(len(mask), dtype=bool)
-    mask_arr = mask.values
-    day_arr = days.values
-
-    last_day = None
-    last_idx = -cooldown - 1
-    for i in range(len(mask_arr)):
-        if day_arr[i] != last_day:
-            last_day = day_arr[i]
-            last_idx = -cooldown - 1
-        if mask_arr[i] and (i - last_idx) > cooldown:
-            out[i] = True
-            last_idx = i
-    return out
 
 
 def add_discrete_triggers(df: pd.DataFrame) -> pd.DataFrame:

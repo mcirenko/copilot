@@ -17,7 +17,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from train_trend_specialists_v3 import debounce_mask_by_day
+from features.core import debounce_mask_by_day
+from features.indicators import compute_5m_sma54, safe_atr_denom
 
 
 PIVOT_RETEST_COOLDOWN_BARS = 10
@@ -58,11 +59,9 @@ def add_pivot_retest_features_and_triggers(
     `add_v3_features`/`_add_live_v3_features`, `add_mr_features_and_triggers`,
     and `add_intraday_level_columns`).
     """
-    ts_close = df.set_index("bar_end_et")["close"]
-    c5 = ts_close.resample("5min", closed="right", label="right").last().dropna()
-    sma54_5m = c5.rolling(54).mean().reindex(ts_close.index, method="ffill").values
+    sma54_5m = compute_5m_sma54(df).to_numpy()
 
-    atr = df["atr_14"].clip(lower=0.25)
+    atr = safe_atr_denom(df["atr_14"])
     close = df["close"]
     ema9_5m = df["ema9_5m"]
 
