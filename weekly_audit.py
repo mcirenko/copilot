@@ -44,6 +44,7 @@ from analytics_engine import (
     _load_feedback_jsonl,
     _parse_float,
     _parse_iso_date,
+    partition_independent_trades,
 )
 from specialist_registry import (
     DEFAULT_REGISTRY_PATH,
@@ -343,12 +344,15 @@ def compute_weekly_audit(
     retired_rows = []
     for key, entry in spec_entries.items():
         trades = by_spec.get(key, [])
-        stats, pf_raw = _compute_trade_stats(trades)
-        cov = _compute_regime_coverage(trades)
-        ex1_ev, top1_pct, top1_day = _compute_ex_top1_day(trades)
-        ci_lo, ci_hi = _bootstrap_ev_ci90([float(t["net_r"]) for t in trades])
+        raw_stats, _ = _compute_trade_stats(trades)
+        indep_trades, overlap_trades = partition_independent_trades(trades)
+        stats, pf_raw = _compute_trade_stats(indep_trades)
+        ov_stats, _ = _compute_trade_stats(overlap_trades)
+        cov = _compute_regime_coverage(indep_trades)
+        ex1_ev, top1_pct, top1_day = _compute_ex_top1_day(indep_trades)
+        ci_lo, ci_hi = _bootstrap_ev_ci90([float(t["net_r"]) for t in indep_trades])
 
-        recent_tr = [t for t in trades if t["trading_day"] in recent_5d]
+        recent_tr = [t for t in indep_trades if t["trading_day"] in recent_5d]
         recent_ev = round(sum(float(t["net_r"]) for t in recent_tr) / len(recent_tr), 3) if recent_tr else None
 
         gov = _evaluate_governance_verdict(entry, stats, pf_raw, cov, ex1_ev, ci_lo, ci_hi)
@@ -364,6 +368,12 @@ def compute_weekly_audit(
             "retire_reason": entry.get("retire_reason"),
             "offline_baseline": entry.get("offline_baseline") or {},
             **stats,
+            "indep_n": stats["n"],
+            "raw_n": raw_stats["n"],
+            "raw_ev_r": raw_stats["ev_r"],
+            "overlap_n": ov_stats["n"],
+            "overlap_ev_r": ov_stats["ev_r"],
+            "overlap_win_pct": ov_stats["win_pct"],
             "coverage": cov,
             "ex_top1_day_ev_r": ex1_ev,
             "top1_day_pct": top1_pct,
@@ -379,11 +389,11 @@ def compute_weekly_audit(
         else:
             active_rows.append(row)
 
-    # Champion vs. Challenger head-to-head on strictly overlapping trading days
+    # Champion vs. Challenger head-to-head on strictly overlapping trading days (independent trades)
     head_to_head = []
     for parent_key, chal_key in get_champion_challenger_pairs(reg):
-        p_trades = by_spec.get(parent_key, [])
-        c_trades = by_spec.get(chal_key, [])
+        p_trades, _ = partition_independent_trades(by_spec.get(parent_key, []))
+        c_trades, _ = partition_independent_trades(by_spec.get(chal_key, []))
         shared_days = sorted(
             {t["trading_day"] for t in p_trades if t.get("trading_day")}
             & {t["trading_day"] for t in c_trades if t.get("trading_day")}
@@ -483,7 +493,7 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
         f"# Feruza Weekly Governance & Calibration Audit — {audit['as_of_date']}",
         "",
         "> **Strictly Read-Only Report:** No live parameters, thresholds, or tiers were modified.",
-        "> Action recommendations require clearing **all three** multi-regime evidence gates (Trades + Calendar Weeks + Distinct Regimes).",
+        "> Action recommendations require clearing **all three** multi-regime evidence gates on **independent non-overlapping trades** (Indep N + Calendar Weeks + Distinct Regimes).",
         "",
         "## 1. Portfolio Snapshot",
         f"- **Live History:** {meta['first_day'] or '--'} → {meta['last_day'] or '--'} ({meta['live_trading_days']} alert days, {meta['total_resolved_trades']} resolved trades)",
@@ -491,8 +501,8 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
         f"- **Quarterly Refit Readiness:** `{meta['quarterly_refit_progress']}` ({'DUE — schedule expanding-window refit' if meta['quarterly_refit_due'] else 'not due yet'})",
         f"- **Live Tape Days Recorded:** `{meta['tape_days_recorded']}`",
         "",
-        "## 2. Active Specialist Governance Scorecard",
-        "| Specialist | Status | Role | N (Days / Wks) | Regimes (≥3 tr) | WR% | EV(R) | 90% CI | Ex-Top1 EV | PF | Roll-20 EV | Last 5d EV (noisy) | Governance Verdict |",
+        "## 2. Active Specialist Governance Scorecard (Independent Non-Overlapping Trades)",
+        "| Specialist | Status | Role | Indep N / Raw (Days / Wks) | Regimes (≥3 tr) | WR% | Indep EV(R) | 90% CI | Ex-Top1 EV | PF | Roll-20 EV | Overlap Repeat EV (N) | Governance Verdict |",
         "| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
     ]
 
@@ -504,18 +514,23 @@ def render_audit_markdown(audit: dict[str, Any]) -> str:
             if (s["ci90_lo"] is not None and s["ci90_hi"] is not None)
             else "--"
         )
-        r5_txt = (
-            f"{s['recent_5d_ev_r']:+.3f}R ({s['recent_5d_n']})"
-            if s["recent_5d_ev_r"] is not None
-            else "--"
+        ov_txt = (
+            f"{s['overlap_ev_r']:+.3f}R ({s['overlap_n']})"
+            if s.get("overlap_n", 0) > 0 and s.get("overlap_ev_r") is not None
+            else "0"
+        )
+        n_txt = (
+            f"{s['indep_n']}/{s['raw_n']} ({cov['trading_days']}d / {cov['calendar_weeks']}w)"
+            if s.get("raw_n", s["n"]) != s["indep_n"]
+            else f"{s['indep_n']} ({cov['trading_days']}d / {cov['calendar_weeks']}w)"
         )
         parent_suffix = f" (vs `{s['parent_key']}`)" if s.get("parent_key") else ""
         lines.append(
             f"| **{s['title']}** (`{s['spec_key']}`){parent_suffix} | `{s['status']}` | {s['role']} | "
-            f"{s['n']} ({cov['trading_days']}d / {cov['calendar_weeks']}w) | {regs_txt} | "
+            f"{n_txt} | {regs_txt} | "
             f"{_fmt(s['win_pct'], '{:.1f}', '%')} | {_fmt(s['ev_r'], '{:+.3f}', 'R')} | {ci_txt} | "
             f"{_fmt(s['ex_top1_day_ev_r'], '{:+.3f}', 'R')} | {_fmt(s['profit_factor'], '{:.2f}')} | "
-            f"{_fmt(s['rolling_20_ev_r'], '{:+.3f}', 'R')} | {r5_txt} | **{s['governance']['verdict']}** |"
+            f"{_fmt(s['rolling_20_ev_r'], '{:+.3f}', 'R')} | {ov_txt} | **{s['governance']['verdict']}** |"
         )
 
     action_items = [s for s in audit["active_specialists"] if s["governance"]["action_recommended"]]

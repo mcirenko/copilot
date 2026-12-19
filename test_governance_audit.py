@@ -214,6 +214,48 @@ class TestGovernanceAudit(unittest.TestCase):
             self.assertIn("short_mr_stop1.5_v2", md)
             self.assertIn("Bull EMA Stack", md)
 
+    def test_4_overlapping_shadow_alerts_do_not_inflate_promotion_gate(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            reg_p = td_p / "reg.json"
+            csv_p = td_p / "alerts.csv"
+            fb_p = td_p / "fb.jsonl"
+            sr.load_registry(reg_p, create_if_missing=True)
+
+            # 10 independent setups across 4 weeks, each followed by 3 overlapping repeats -> 40 raw alerts, ONLY 10 independent!
+            days = [
+                "2026-12-01", "2026-12-02", "2026-12-08", "2026-12-09",
+                "2026-12-15", "2026-12-16", "2026-12-22", "2026-12-23",
+                "2026-12-29", "2026-12-30",
+            ]
+            rows = []
+            for idx, d in enumerate(days):
+                reg_lbl = "CHOP" if idx % 2 == 0 else "TREND UP"
+                # 1st entry at 10:00 exiting at 10:25 (independent)
+                rows.append({
+                    "trading_day": d, "time_et": "10:00:00", "exit_time_et": "10:25:00",
+                    "spec_key": "long_5m_ema9_dip_1s", "specialist": "Long 5m-EMA9 Dip (1s)",
+                    "side": "LONG", "tier": "SHADOW", "status": "TP HIT",
+                    "net_r": 1.60, "net_pts": 32.0, "atr_14": 20.0, "regime": reg_lbl,
+                })
+                # 3 overlapping repeat entries at 10:05, 10:10, 10:15 (all before 10:25 exit!)
+                for mm in (5, 10, 15):
+                    rows.append({
+                        "trading_day": d, "time_et": f"10:{mm:02d}:00", "exit_time_et": "10:25:00",
+                        "spec_key": "long_5m_ema9_dip_1s", "specialist": "Long 5m-EMA9 Dip (1s)",
+                        "side": "LONG", "tier": "SHADOW", "status": "TP HIT",
+                        "net_r": 1.60, "net_pts": 32.0, "atr_14": 20.0, "regime": reg_lbl,
+                    })
+            _write_csv(csv_p, rows)
+
+            audit = wa.compute_weekly_audit(csv_p, fb_p, reg_p, td_p / "tape", as_of_date="2026-12-31")
+            sp = next(s for s in audit["active_specialists"] if s["spec_key"] == "long_5m_ema9_dip_1s")
+            self.assertEqual(sp["raw_n"], 40)
+            self.assertEqual(sp["indep_n"], 10)
+            self.assertEqual(sp["overlap_n"], 30)
+            self.assertFalse(sp["governance"]["evidence_ready"])
+            self.assertIn("N 10/30", sp["governance"]["verdict"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

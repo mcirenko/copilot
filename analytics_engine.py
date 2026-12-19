@@ -148,6 +148,60 @@ def _parse_time_minutes(time_et: Any) -> int | None:
         return None
 
 
+def _parse_time_seconds(time_et: Any) -> int | None:
+    s = str(time_et or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hh = int(parts[0])
+        mm = int(parts[1])
+        ss = int(parts[2]) if len(parts) >= 3 else 0
+        return hh * 3600 + mm * 60 + ss
+    except Exception:
+        return None
+
+
+def partition_independent_trades(
+    trades: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    r"""
+    Split a single specialist's chronological trades into `(independent, overlapping)`.
+    An alert is `overlapping` if it enters while the currently accepted independent
+    trade for the same specialist on the same trading day is still OPEN
+    (`entry_sec < active_exit_sec`). Prevents correlated repeat alerts from
+    inflating live sample counts while preserving overlapping SHADOW entries for
+    entry-timing research.
+    """
+    independent: list[dict[str, Any]] = []
+    overlapping: list[dict[str, Any]] = []
+    cur_day: str | None = None
+    active_exit_sec: int | None = None
+
+    for t in trades:
+        day = str(t.get("trading_day", "") or "")
+        if day != cur_day:
+            cur_day = day
+            active_exit_sec = None
+
+        entry_sec = _parse_time_seconds(t.get("time_et"))
+        exit_sec = _parse_time_seconds(t.get("exit_time_et"))
+
+        if entry_sec is not None and active_exit_sec is not None and entry_sec < active_exit_sec:
+            overlapping.append(t)
+            continue
+
+        independent.append(t)
+        if entry_sec is not None and exit_sec is not None and exit_sec > entry_sec:
+            active_exit_sec = exit_sec
+        else:
+            active_exit_sec = None
+
+    return independent, overlapping
+
+
 def _classify_time_bucket(time_et: Any) -> str:
     mins = _parse_time_minutes(time_et)
     if mins is None:
@@ -187,6 +241,7 @@ def _load_alerts_csv(csv_path: Path) -> list[dict[str, Any]]:
                     "_idx": idx,
                     "trading_day": str(r.get("trading_day", "") or "").strip(),
                     "time_et": str(r.get("time_et", "") or "").strip(),
+                    "exit_time_et": str(r.get("exit_time_et", "") or "").strip(),
                     "spec_key": spec_key,
                     "specialist": str(r.get("specialist", "") or "").strip()
                     or BASELINE_BENCHMARKS.get(spec_key, {}).get("title", spec_key),
@@ -553,12 +608,18 @@ def compute_analytics(
         side = bm.get("side") or (trades[-1]["side"] if trades else "")
 
         metrics, pf_raw = _compute_trade_stats(trades)
+        indep_trades, overlap_trades = partition_independent_trades(trades)
+        indep_metrics, indep_pf_raw = _compute_trade_stats(indep_trades)
+        badge_n = indep_metrics["n"] if str(spec_tier).upper() == "SHADOW" else metrics["n"]
+        badge_ev = indep_metrics["ev_r"] if str(spec_tier).upper() == "SHADOW" else metrics["ev_r"]
+        badge_pf = indep_pf_raw if str(spec_tier).upper() == "SHADOW" else pf_raw
+        badge_r20 = indep_metrics["rolling_20_ev_r"] if str(spec_tier).upper() == "SHADOW" else metrics["rolling_20_ev_r"]
         badge = _compute_status_badge(
             tier=spec_tier,
-            n=metrics["n"],
-            ev_r=metrics["ev_r"],
-            pf_raw=pf_raw,
-            rolling_20_ev_r=metrics["rolling_20_ev_r"],
+            n=badge_n,
+            ev_r=badge_ev,
+            pf_raw=badge_pf,
+            rolling_20_ev_r=badge_r20,
         )
         bm_ev = bm.get("ev_r")
         ev_delta = (
@@ -572,6 +633,10 @@ def compute_analytics(
             "side": side,
             "tier": spec_tier,
             **metrics,
+            "indep_n": indep_metrics["n"],
+            "overlap_n": len(overlap_trades),
+            "indep_ev_r": indep_metrics["ev_r"],
+            "indep_win_pct": indep_metrics["win_pct"],
             "baseline_ev_r": bm_ev,
             "baseline_win_pct": bm.get("win_pct"),
             "baseline_source": bm.get("source", ""),
